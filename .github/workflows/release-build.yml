@@ -1,0 +1,65 @@
+name: Fork release build
+
+on:
+  workflow_dispatch:
+    inputs:
+      fork_revision:
+        description: 'Positive fork release sequence for the Cargo.toml version'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: '1.100.1'
+
+jobs:
+  package:
+    name: Package ${{ matrix.target }}
+    if: github.repository == 'razvan0birsan/leantime-mcp' && github.ref == 'refs/heads/uat'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Rust
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
+          rustup override set "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build and verify package
+        shell: bash
+        env:
+          FORK_REVISION: ${{ inputs.fork_revision }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo build --release --locked --target "$TARGET"
+          bash scripts/package-release.sh "$FORK_REVISION" "$TARGET"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fork-release-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

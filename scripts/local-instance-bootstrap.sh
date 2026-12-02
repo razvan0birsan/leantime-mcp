@@ -41,8 +41,9 @@ if echo "$LOCATION" | grep -q "/install"; then
     --data-urlencode "installAction=Install" \
     -o /dev/null
 
-  TOKEN="$(docker compose exec -T leantime-db mysql -uroot -proot-dev leantime -N -s \
-    -e "SELECT pwReset FROM zp_user WHERE id=1" 2>/dev/null | tr -d '[:space:]')"
+  TOKEN="$(docker compose exec -T leantime-db sh -c \
+    'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot leantime -N -s -e "$1"' sh \
+    "SELECT pwReset FROM zp_user WHERE id=1" 2>/dev/null | tr -d '[:space:]')"
   [ -n "$TOKEN" ] || die "could not read the invite token from the database"
 
   log "completing user invite (5 steps)"
