@@ -44,12 +44,17 @@ cp "${CARGO_TARGET_DIR:-target}/${target}/release/leantmcp${extension}" "dist/$a
   cd dist
   "${checksum[@]}" "$artifact" > "${artifact}.sha256"
   "${checksum[@]}" --check "${artifact}.sha256"
+  "./$artifact" --version
   {
     printf 'version=%s\n' "$version"
     printf 'target=%s\n' "$target"
     printf 'fork_commit=%s\n' "$fork_commit"
     printf 'upstream_commit=%s\n' "$upstream_commit"
     printf 'cargo_lock_sha256=%s\n' "$lock_checksum"
+    if [[ -n "${REQUIRED_CI_RUN_ID:-}" ]]; then
+      printf 'required_ci_run_id=%s\nrequired_ci_run_attempt=%s\n' \
+        "$REQUIRED_CI_RUN_ID" "${REQUIRED_CI_RUN_ATTEMPT:?CI run attempt required}"
+    fi
     rustc -Vv
   } > "${artifact}.build-info.txt"
 )

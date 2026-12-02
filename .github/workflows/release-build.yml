@@ -1,8 +1,19 @@
 name: Fork release build
 
 on:
+  pull_request:
+    branches: [uat]
+    paths:
+      - .github/workflows/release-build.yml
+      - .github/workflows/package-binaries.yml
+      - scripts/package-release.sh
+      - scripts/check-release-candidate.sh
   workflow_dispatch:
     inputs:
+      reviewed_sha:
+        description: 'Full reviewed commit SHA from uat with a successful Required CI push check'
+        required: true
+        type: string
       fork_revision:
         description: 'Positive fork release sequence for the Cargo.toml version'
         required: true
@@ -11,55 +22,47 @@ on:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-  RUST_VERSION: '1.100.1'
+concurrency:
+  group: release-build-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  package:
-    name: Package ${{ matrix.target }}
-    if: github.repository == 'razvan0birsan/leantime-mcp' && github.ref == 'refs/heads/uat'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-          - os: macos-15
-            target: aarch64-apple-darwin
-          - os: macos-15
-            target: x86_64-apple-darwin
+  preview:
+    name: Preview packaging
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/package-binaries.yml
+    with:
+      revision: preview
+
+  verify:
+    name: Verify release candidate
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'razvan0birsan/leantime-mcp'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      ci_run_id: ${{ steps.verify.outputs.ci_run_id }}
+      ci_run_attempt: ${{ steps.verify.outputs.ci_run_attempt }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Set up Rust
-        shell: bash
+      - name: Check reviewed source, Required CI, and tag protection
+        id: verify
         env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
-          rustup override set "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: ${{ matrix.target }}
-      - name: Build and verify package
-        shell: bash
-        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
           FORK_REVISION: ${{ inputs.fork_revision }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          cargo build --release --locked --target "$TARGET"
-          bash scripts/package-release.sh "$FORK_REVISION" "$TARGET"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: fork-release-${{ matrix.target }}
-          path: dist/
-          if-no-files-found: error
-          retention-days: 14
+          FORK_LEGACY_TAG_RULESET_ID: ${{ vars.FORK_LEGACY_TAG_RULESET_ID }}
+        run: bash scripts/check-release-candidate.sh
+
+  candidate:
+    name: Candidate packaging
+    needs: verify
+    uses: ./.github/workflows/package-binaries.yml
+    with:
+      revision: ${{ inputs.fork_revision }}
+      ci_run_id: ${{ needs.verify.outputs.ci_run_id }}
+      ci_run_attempt: ${{ needs.verify.outputs.ci_run_attempt }}

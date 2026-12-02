@@ -27,8 +27,7 @@ jobs:
         include:
           - platform: Linux
             os: ubuntu-latest
-            binary: target/x86_64-unknown-linux-gnu/release/leantmcp
-            build_args: --target x86_64-unknown-linux-gnu
+            binary: target/release/leantmcp
           - platform: Windows
             os: windows-latest
             binary: target/release/leantmcp.exe
@@ -39,7 +38,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0
           persist-credentials: false
       - run: rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
         shell: bash
@@ -52,7 +50,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Build
-        run: cargo build --release --locked ${{ matrix.build_args }}
+        run: cargo build --release --locked
       - name: Unit and integration tests
         run: cargo test --locked
       - name: Version, keyring and URL flows
@@ -68,16 +66,6 @@ jobs:
           "$BINARY" url show | grep -q 'ci-instance'
       - name: MCP initialization and tool discovery
         run: python scripts/mcp-smoke.py "${{ matrix.binary }}"
-      - name: Verify Linux release packaging
-        if: runner.os == 'Linux'
-        run: bash scripts/package-release.sh preview x86_64-unknown-linux-gnu
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: runner.os == 'Linux'
-        with:
-          name: release-preview-x86_64-unknown-linux-gnu
-          path: dist/
-          if-no-files-found: error
-          retention-days: 7
 
   msrv:
     name: Rust 1.88 MSRV
