@@ -70,9 +70,11 @@ Each CI job uses a separate Compose project and runner, temporary credentials, a
   LEANTIME_API_KEY="$(bash scripts/local-instance-bootstrap.sh)"
   export LEANTIME_API_KEY LEANTIME_E2E=local
   bash tests/e2e/run.sh ./target/debug/leantmcp
-  cargo +1.100.1 test --locked --test e2e_local --test e2e_readonly -- --nocapture --test-threads=1
+  cargo +1.100.1 test --locked --no-fail-fast --test e2e_local --test e2e_readonly -- --nocapture --test-threads=1
 )
 ```
+
+The foundation acceptance run found a compatibility failure on both `3.13.2` and `latest`. The seven binary smoke assertions passed, then the exhaustive suite stopped at `leantime_update_milestone` because the server rejected `tickets.patch` with JSON-RPC error `-32601` (`Method is not available via API: patch`). The exhaustive suite remains a required check. Cargo still runs the independent read-only suite after a failure. See the [acceptance run](https://github.com/razvan0birsan/leantime-mcp/actions/runs/46892032871).
 
 ## Building and approving a release
 

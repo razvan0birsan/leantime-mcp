@@ -131,7 +131,7 @@ jobs:
       - name: Exhaustive and read-only E2E
         env:
           LEANTIME_E2E: local
-        run: cargo test --locked --test e2e_local --test e2e_readonly -- --nocapture --test-threads=1
+        run: cargo test --locked --no-fail-fast --test e2e_local --test e2e_readonly -- --nocapture --test-threads=1
       - name: Container status
         if: failure()
         run: docker compose ps --all
