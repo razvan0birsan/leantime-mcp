@@ -37,11 +37,12 @@ cargo +1.100.1 clippy --locked --all-targets -- -D warnings
 cargo +1.100.1 test --locked
 cargo +1.100.1 build --release --locked
 python3 scripts/mcp-smoke.py target/release/leantmcp
+rustup toolchain install 1.88.0 --profile minimal
 cargo +1.88.0 check --locked --all-targets
 cargo deny --locked --all-features check
 ```
 
-CI runs on PRs to `uat` or `main`, pushes to those branches, and manual dispatch. The Windows and macOS jobs retain the upstream CLI and platform checks. Ordinary tests cover mocked HTTP behavior, read-only profiles, permission and traversal checks, destructive-mode gating, idempotency regressions and stdio progress. The two live integration tests opt in with explicit fixture credentials. RustSec advisories and the existing `deny.toml` license and dependency policies run through cargo-deny 0.22.2. The required check is **Required CI**.
+Fork CI runs on PRs to `uat`, pushes to `uat`, and manual dispatch. The fork workflow also accepts `main` to preserve the upstream trigger convention. A push to the clean `main` mirror uses the workflow in the mirrored revision. The Windows and macOS jobs retain the upstream CLI and platform checks. Ordinary tests cover mocked HTTP behavior, read-only profiles, permission and traversal checks, destructive-mode gating, idempotency regressions and stdio progress. The two live integration tests opt in with explicit fixture credentials. RustSec advisories and the existing `deny.toml` license and dependency policies run through cargo-deny 0.22.2. The required check is **Required CI**.
 
 ### Leantime compatibility
 
@@ -79,14 +80,14 @@ Use `X.Y.Z-fork.N`, where `X.Y.Z` comes from the upstream package version in `Ca
 
 1. Review the intended `uat` commit and verify its green **Required CI** check. Prepare release notes under the fork version with the date, upstream revision, fork commit, and user-facing fork changes. Include links to any upstream changes, compatibility evidence and known limitations.
 2. Run **Fork release build** on `uat` in Actions with the planned fork sequence. The run is a candidate build that uploads Actions artifacts. Confirm its source is the exact reviewed commit before using any artifact.
-3. Download all five packages. Each contains a binary, a `.sha256` file and a `.build-info.txt` file. Check each checksum with `sha256sum --check <binary>.sha256` or `shasum -a 256 -c <binary>.sha256` from the directory containing the binary. Verify the fork commit, upstream ancestor, Cargo.lock hash, Rust compiler and target against the reviewed source and run the binary's `--version` on the intended platform.
-4. After approval, create an annotated `fork/vX.Y.Z-fork.N` tag at the exact built commit. Push that tag explicitly. Create a draft GitHub Release in the fork, attach the verified binaries, checksums and build information, and publish the draft as a separate maintainer action. Increment the fork sequence to correct or replace a release.
+3. Download all five packages. Each contains a binary, a `.sha256` file, a `.build-info.txt` file and the upstream MIT license. Check each checksum with `sha256sum --check <binary>.sha256` or `shasum -a 256 -c <binary>.sha256` from the directory containing the binary. Verify the fork commit, upstream ancestor, Cargo.lock hash, Rust compiler and target against the reviewed source and run the binary's `--version` on the intended platform.
+4. After approval, create an annotated `fork/vX.Y.Z-fork.N` tag at the exact built commit. Push that tag explicitly. Create a draft GitHub Release in the fork, attach the verified binaries, checksums, build information and MIT license, and publish the draft as a separate maintainer action. Increment the fork sequence to correct or replace a release.
 
 The supported targets are Linux x86_64 and ARM64, Windows x86_64, and macOS Intel and ARM64. Builds use the committed lockfile, a pinned compiler, explicit Rust target triples, and named GitHub-hosted runner images. Runner image revisions and system toolchains can vary across runs. Build metadata records the exact Rust compiler, the lockfile hash, the checkout commit and its merge base with the upstream mirror. The preview uses the same packager with the release identifier `X.Y.Z-preview`.
 
 ## Repository settings for the maintainer
 
-1. Open the fork's **Actions** tab and enable workflows if the fork activation banner is present. In **Settings → Actions → General**, select the read-only default token permissions and leave workflow approval of pull requests disabled. CI itself only requests `contents: read`.
+1. Open the fork's **Actions** tab and enable workflows if the fork activation banner is present. In **Settings → Actions → General**, select the read-only default token permissions and leave **Allow GitHub Actions to create and approve pull requests** unchecked. CI itself only requests `contents: read`.
 2. After the foundation PR merges, change **Settings → General → Default branch** to `uat`. GitHub uses the default branch's workflow definitions for manual dispatch. Keep `main` as the upstream mirror, and use the explicit synchronization command above. Verify the **Run workflow** control appears for **CI** and **Fork release build**.
 3. Under **Settings → Rules → Rulesets**, create an active branch ruleset targeting `uat`. Enable **Require a pull request before merging** with zero approvals, **Require status checks to pass** with **Required CI** from GitHub Actions and the up-to-date branch option, **Block force pushes**, and **Restrict deletions**. Use the first successful PR run to populate the check picker. Leave the bypass list empty.
 4. Create two active branch rulesets for `main`. In the first, enable **Block force pushes** and **Restrict deletions** with an empty bypass list. In the second, enable **Restrict updates** and grant **Repository admin** an **Always** bypass for the reviewed fast-forward command. Keeping the rules separate ensures the sync bypass applies only to updates.

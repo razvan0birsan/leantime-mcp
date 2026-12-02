@@ -38,6 +38,7 @@ if [[ "$target" == *-windows-* ]]; then
 fi
 artifact="leantmcp-${version}-${target}${extension}"
 mkdir -p dist
+cp LICENSE dist/LICENSE
 cp "${CARGO_TARGET_DIR:-target}/${target}/release/leantmcp${extension}" "dist/$artifact"
 (
   cd dist
