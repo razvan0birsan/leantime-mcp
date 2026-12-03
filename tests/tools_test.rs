@@ -62,7 +62,16 @@ fn parse(r: &Value) -> (bool, Value) {
 }
 
 fn rpc_ok(result: Value) -> String {
-    json!({ "jsonrpc": "2.0", "result": result, "id": 1 }).to_string()
+    rpc_ok_with_id(1, result)
+}
+
+fn rpc_ok_with_id(id: u64, result: Value) -> String {
+    json!({ "jsonrpc": "2.0", "result": result, "id": id }).to_string()
+}
+
+fn successful_patch_response(request: &mockito::Request) -> Vec<u8> {
+    let body: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+    rpc_ok_with_id(body["id"].as_u64().unwrap(), json!([true])).into_bytes()
 }
 
 // ---------------------------------------------------------------- update_project
@@ -981,7 +990,7 @@ async fn update_ticket_sends_only_changed_fields() {
         })
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(true)))
+        .with_body(rpc_ok_with_id(3, json!(true)))
         .create_async()
         .await;
 
@@ -1039,7 +1048,7 @@ async fn update_ticket_patch_wrapped_false_reports_ok_false() {
         })
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([false])))
+        .with_body(rpc_ok_with_id(3, json!([false])))
         .create_async()
         .await;
 
@@ -1087,7 +1096,10 @@ async fn update_ticket_soft_error_reports_ok_false() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"msg": "no access", "type": "error"})))
+        .with_body(rpc_ok_with_id(
+            3,
+            json!({"msg": "no access", "type": "error"}),
+        ))
         .create_async()
         .await;
 
@@ -2886,7 +2898,7 @@ async fn update_ticket_envelope_reports_changed_and_unchanged() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body(rpc_ok_with_id(3, json!([true])))
         .expect(1)
         .create_async()
         .await;
@@ -2954,7 +2966,7 @@ async fn update_milestone_envelope_reports_changed() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(true)))
+        .with_body(rpc_ok_with_id(3, json!(true)))
         .create_async()
         .await;
 
@@ -3084,7 +3096,7 @@ async fn bulk_schedule_execution_carries_timeout_warning() {
         .expect(19)
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(successful_patch_response)
         .create_async()
         .await;
 
@@ -3100,6 +3112,7 @@ async fn bulk_schedule_execution_carries_timeout_warning() {
     .await;
     let (is_err, parsed) = parse(&r);
     assert!(!is_err, "{:?}", parsed);
+    assert_eq!(parsed["summary"]["created"], 19, "{parsed}");
     let w = parsed["warnings"].as_array().expect("warnings on schedule");
     assert_eq!(w.len(), 1);
     assert!(w[0].as_str().unwrap().contains("Estimated duration"));
@@ -3117,7 +3130,7 @@ async fn bulk_update_execution_envelope_carries_timeout_warning() {
         .expect(19)
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(successful_patch_response)
         .create_async()
         .await;
 
@@ -3132,6 +3145,7 @@ async fn bulk_update_execution_envelope_carries_timeout_warning() {
     .await;
     let (is_err, parsed) = parse(&r);
     assert!(!is_err, "{:?}", parsed);
+    assert_eq!(parsed["summary"]["created"], 19, "{parsed}");
     let w = parsed["warnings"].as_array().expect("warnings on update");
     assert_eq!(w.len(), 1);
     assert!(w[0].as_str().unwrap().contains("Estimated duration"));
@@ -3180,9 +3194,10 @@ async fn bulk_ticket_patches_send_only_supplied_fields_and_report_failure_per_it
 
 #[tokio::test]
 async fn legacy_ticket_patch_requires_an_explicit_dispatch_rejection() {
-    for detail in [
-        "Method doesn't exist: patchTicket",
-        "Method is not available via API: patchTicket",
+    for (detail, response_id) in [
+        ("Method doesn't exist: patchTicket", 2),
+        ("Method is not available via API: patchTicket", 2),
+        ("Method doesn't exist: patchTicket", 1),
     ] {
         let mut server = Server::new_async().await;
         let native = server
@@ -3206,7 +3221,7 @@ async fn legacy_ticket_patch_requires_an_explicit_dispatch_rejection() {
                 "jsonrpc": "2.0", "id": 2, "method": "leantime.rpc.tickets.patch",
                 "params": {"id": "17", "params": {"tags": ""}}
             })))
-            .with_body(json!({"jsonrpc": "2.0", "id": 2, "result": [true]}).to_string())
+            .with_body(rpc_ok_with_id(response_id, json!([true])))
             .expect(1)
             .create_async()
             .await;
@@ -3214,7 +3229,17 @@ async fn legacy_ticket_patch_requires_an_explicit_dispatch_rejection() {
         let (is_error, parsed) =
             parse(&call("leantime_bulk_update_tickets", args, &server.url()).await);
         assert!(!is_error, "{parsed}");
-        assert_eq!(parsed["results"][0]["ok"], true, "{parsed}");
+        let result = &parsed["results"][0];
+        assert_eq!(result["ok"], response_id == 2, "{parsed}");
+        if response_id != 2 {
+            assert!(
+                result["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Unconfirmed ticket update"),
+                "{parsed}"
+            );
+        }
         native.assert_async().await;
         legacy.assert_async().await;
     }
@@ -3222,11 +3247,23 @@ async fn legacy_ticket_patch_requires_an_explicit_dispatch_rejection() {
 
 #[tokio::test]
 async fn ticket_patch_does_not_fallback_after_failed_or_ambiguous_responses() {
+    let invalid_reply = "Unconfirmed ticket update";
+    let method_rejection = json!({
+        "code": -32601, "message": "Method not found", "data": "Method doesn't exist: patchTicket"
+    });
     for (status, body, expected_error) in [
         (401, String::new(), "401"),
         (403, String::new(), "403"),
         (504, String::new(), "Ambiguous outcome"),
-        (200, "truncated".into(), "Parse error"),
+        (200, "truncated".into(), invalid_reply),
+        (200, rpc_ok_with_id(999, json!(true)), invalid_reply),
+        (200, json!({"jsonrpc": "2.0", "result": true}).to_string(), invalid_reply),
+        (200, json!({"jsonrpc": "1.0", "id": 1, "result": true}).to_string(), invalid_reply),
+        (200, json!({"id": 1, "result": true}).to_string(), invalid_reply),
+        (200, json!([{"jsonrpc": "2.0", "id": 1, "result": true}]).to_string(), invalid_reply),
+        (200, json!({"jsonrpc": "2.0", "id": 1}).to_string(), invalid_reply),
+        (200, json!({"jsonrpc": "2.0", "id": 1, "result": true, "error": method_rejection}).to_string(), invalid_reply),
+        (200, json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601}}).to_string(), invalid_reply),
         (200, rpc_ok(Value::Null), ""),
         (200, rpc_ok(json!([])), ""),
         (200, json!({"jsonrpc": "2.0", "id": 1, "error": {
@@ -3240,7 +3277,7 @@ async fn ticket_patch_does_not_fallback_after_failed_or_ambiguous_responses() {
         }}).to_string(), "Method not found"),
         (200, json!({"jsonrpc": "2.0", "id": 2, "error": {
             "code": -32601, "message": "Method not found", "data": "Method doesn't exist: patchTicket"
-        }}).to_string(), "Invalid method rejection response"),
+        }}).to_string(), invalid_reply),
     ] {
         let mut server = Server::new_async().await;
         let native = server
