@@ -194,6 +194,17 @@ async fn local_e2e_ticket_patch_persistence() {
     })).await;
     let sid = id_str(&ok(&sprint, "create patch sprint").parsed["id"]);
 
+    let before = e
+        .call(
+            "leantime_get_ticket",
+            json!({"ticketId": tid, "projectId": pid}),
+        )
+        .await;
+    assert!(ok(&before, "read patch fixture").parsed["description"]
+        .as_str()
+        .unwrap()
+        .contains("To be cleared"));
+
     let update = e
         .call(
             "leantime_update_milestone",
@@ -245,7 +256,11 @@ async fn local_e2e_ticket_patch_persistence() {
         .await;
     let saved = &ok(&saved, "re-read patched ticket").parsed;
     assert_eq!(saved["headline"], "Renamed ticket");
-    assert_eq!(saved["description"], "");
+    // Leantime versions serialize a cleared description as either null or "".
+    assert!(
+        matches!(saved.get("description"), Some(Value::Null)) || saved["description"] == "",
+        "{saved}"
+    );
 
     let update = e.call("leantime_bulk_update_tickets", json!({
         "projectId": pid, "updates": [{"ticketId": tid, "headline": "Bulk renamed ticket", "status": 0}]
@@ -289,7 +304,10 @@ async fn local_e2e_ticket_patch_persistence() {
     let saved = &ok(&saved, "re-read bulk scheduled ticket").parsed;
     assert_eq!(id_str(&saved["sprint"]), sid);
     assert_eq!(saved["headline"], "Bulk renamed ticket");
-    assert_eq!(saved["description"], "");
+    assert!(
+        matches!(saved.get("description"), Some(Value::Null)) || saved["description"] == "",
+        "{saved}"
+    );
     assert_eq!(saved["type"], "task");
     assert_eq!(id_str(&saved["status"]), "0");
     assert_eq!(id_str(&saved["projectId"]), pid);
@@ -911,8 +929,8 @@ async fn local_e2e_exhaustive() {
     assert_eq!(
         bulk["summary"]["created"],
         json!(9),
-        "bulk create summary: {}",
-        bulk["summary"]
+        "bulk create result: {}",
+        bulk
     );
     assert_eq!(bulk["summary"]["failed"], json!(0));
     let mut bulk_ids: Vec<String> = Vec::new();
