@@ -75,7 +75,12 @@ async fn progress_token_yields_notifications_before_response() {
         .expect(3) // 2 items + the silent (token-less) call
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(json!({"jsonrpc": "2.0", "result": ["42"], "id": 1}).to_string())
+        .with_body_from_request(|request| {
+            let request: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+            json!({"jsonrpc": "2.0", "result": [42], "id": request["id"]})
+                .to_string()
+                .into_bytes()
+        })
         .create_async()
         .await;
 
