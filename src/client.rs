@@ -203,6 +203,11 @@ pub enum ApiError {
         /// The transient 5xx status the instance returned.
         status: u16,
     },
+    /// The response cannot confirm whether a ticket patch was applied.
+    #[error(
+        "Unconfirmed ticket update: invalid JSON-RPC response. Re-read the ticket before retrying."
+    )]
+    UnconfirmedPatchResponse,
     /// Defensive: the retry loop exited without returning.
     #[error("Unreachable state — please report this bug")]
     Unreachable,
@@ -294,29 +299,43 @@ async fn rpc_roundtrip(
         }
         raw.extend_from_slice(&chunk);
     }
+    let is_ticket_patch = matches!(
+        body["method"].as_str(),
+        Some("leantime.rpc.tickets.patchTicket" | "leantime.rpc.tickets.patch")
+    );
     let json: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
+        Err(_) if is_ticket_patch => return RoundTrip::Fail(ApiError::UnconfirmedPatchResponse),
         Err(e) => return RoundTrip::Fail(ApiError::Parse(e.to_string())),
     };
 
-    if let Some(err) = json.get("error") {
-        let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
-        // A method rejection may authorize a compatibility fallback only
-        // when it is a valid response to the request we just sent.
-        if code == -32601
-            && (json.get("id") != body.get("id")
-                || json["jsonrpc"] != "2.0"
-                || json.get("result").is_some())
-        {
+    let result = json.get("result");
+    let error = json.get("error");
+    let code = error
+        .and_then(|err| err.get("code"))
+        .and_then(Value::as_i64);
+    let message = error
+        .and_then(|err| err.get("message"))
+        .and_then(Value::as_str);
+    let correlated = json["jsonrpc"] == "2.0" && json.get("id") == body.get("id");
+
+    // Both patch endpoints must correlate success and errors to the write.
+    // An invalid envelope may follow an applied mutation, so it is terminal.
+    if is_ticket_patch
+        && (!correlated
+            || result.is_some() == error.is_some()
+            || (error.is_some() && (code.is_none() || message.is_none())))
+    {
+        return RoundTrip::Fail(ApiError::UnconfirmedPatchResponse);
+    }
+
+    if let Some(err) = error {
+        if code == Some(-32601) && (!correlated || result.is_some()) {
             return RoundTrip::Fail(ApiError::Parse("Invalid method rejection response".into()));
         }
         return RoundTrip::Fail(ApiError::Rpc {
-            code,
-            message: err
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("?")
-                .to_string(),
+            code: code.unwrap_or(0),
+            message: message.unwrap_or("?").to_string(),
             data: match err.get("data").and_then(|d| d.as_str()) {
                 Some(d) if !d.is_empty() => format!(" — {}", d),
                 _ => String::new(),
@@ -324,7 +343,7 @@ async fn rpc_roundtrip(
         });
     }
 
-    RoundTrip::Ok(json.get("result").cloned().unwrap_or(Value::Null))
+    RoundTrip::Ok(result.cloned().unwrap_or(Value::Null))
 }
 
 /// Drive one logical request through the shared retry policy:
