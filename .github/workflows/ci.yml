@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, uat, validation/package-01a-foundation, validation/package-01b-foundation]
+    branches: [main, uat, validation/package-01a-foundation, validation/package-01b-foundation, validation/package-01b-macos-intel]
   pull_request:
     branches: [main, uat]
   workflow_dispatch:
@@ -32,7 +32,7 @@ jobs:
             os: windows-latest
             binary: target/release/leantmcp.exe
           - platform: macOS
-            os: macos-latest
+            os: macos-26-intel
             binary: target/release/leantmcp
     runs-on: ${{ matrix.os }}
     steps:
