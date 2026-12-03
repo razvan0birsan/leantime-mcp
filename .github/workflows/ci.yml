@@ -31,9 +31,6 @@ jobs:
           - platform: Windows
             os: windows-latest
             binary: target/release/leantmcp.exe
-          - platform: macOS
-            os: macos-latest
-            binary: target/release/leantmcp
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
