@@ -974,15 +974,14 @@ async fn update_ticket_sends_only_changed_fields() {
         .await;
     let m = server
         .mock("POST", "/api/jsonrpc")
-        .match_body(mockito::Matcher::PartialJsonString(
-            json!({"method": "leantime.rpc.tickets.patch", "params": {
-                "id": "9", "params": {"headline": "New"}
-            }})
-            .to_string(),
-        ))
+        .match_request(|request| {
+            let body: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+            body["method"] == "leantime.rpc.tickets.patchTicket"
+                && body["params"] == json!({"id": 9, "values": {"headline": "New"}, "strict": true})
+        })
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body(rpc_ok(json!(true)))
         .create_async()
         .await;
 
@@ -1005,9 +1004,7 @@ async fn update_ticket_sends_only_changed_fields() {
     m.assert();
 }
 
-// Real Leantime wire shapes (Jsonrpc.php wraps scalar service returns via
-// settype): success = [true], failure = [false]. Regression: the strict
-// `result == true` check used to report ok:false on every successful update.
+// Tolerate the wrapped boolean used by older Leantime JSON-RPC controllers.
 #[tokio::test]
 async fn update_ticket_patch_wrapped_false_reports_ok_false() {
     let mut server = Server::new_async().await;
@@ -1035,12 +1032,11 @@ async fn update_ticket_patch_wrapped_false_reports_ok_false() {
         .await;
     let m = server
         .mock("POST", "/api/jsonrpc")
-        .match_body(mockito::Matcher::PartialJsonString(
-            json!({"method": "leantime.rpc.tickets.patch", "params": {
-                "id": "9", "params": {"headline": "New"}
-            }})
-            .to_string(),
-        ))
+        .match_request(|request| {
+            let body: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+            body["method"] == "leantime.rpc.tickets.patchTicket"
+                && body["params"] == json!({"id": 9, "values": {"headline": "New"}, "strict": true})
+        })
         .with_status(200)
         .with_header("Content-Type", "application/json")
         .with_body(rpc_ok(json!([false])))
@@ -1087,7 +1083,7 @@ async fn update_ticket_soft_error_reports_ok_false() {
     let _m = server
         .mock("POST", "/api/jsonrpc")
         .match_body(mockito::Matcher::PartialJsonString(
-            json!({"method": "leantime.rpc.tickets.patch"}).to_string(),
+            json!({"method": "leantime.rpc.tickets.patchTicket"}).to_string(),
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
@@ -1277,9 +1273,9 @@ async fn bulk_schedule_sends_sprint_and_dates_patch() {
     let mut server = Server::new_async().await;
     let m = server.mock("POST", "/api/jsonrpc")
         .match_body(mockito::Matcher::PartialJsonString(
-            json!({"params": {"id": "9", "params": {"sprint": "2", "editFrom": "2026-01-05", "editTo": "2026-01-10"}}}).to_string()))
+            json!({"method": "leantime.rpc.tickets.patchTicket", "params": {"id": 9, "values": {"sprint": "2", "editFrom": "2026-01-05", "editTo": "2026-01-10"}, "strict": true}}).to_string()))
         .with_status(200).with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true]))).create_async().await;
+        .with_body(rpc_ok(json!(true))).create_async().await;
 
     let r = call("leantime_bulk_schedule_tickets", json!({
         "projectId": "4",
@@ -1960,7 +1956,7 @@ async fn dry_run_update_ticket_from_to_with_status_label() {
         })))
         .create_async()
         .await;
-    // No tickets.patch mock: a write attempt would fail the test.
+    // No ticket patch mock: a write attempt would fail the test.
 
     let r = call(
         "leantime_update_ticket",
@@ -2886,7 +2882,7 @@ async fn update_ticket_envelope_reports_changed_and_unchanged() {
     let m = server
         .mock("POST", "/api/jsonrpc")
         .match_body(mockito::Matcher::PartialJsonString(
-            json!({"method": "leantime.rpc.tickets.patch"}).to_string(),
+            json!({"method": "leantime.rpc.tickets.patchTicket"}).to_string(),
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
@@ -2951,7 +2947,10 @@ async fn update_milestone_envelope_reports_changed() {
     let m = server
         .mock("POST", "/api/jsonrpc")
         .match_body(mockito::Matcher::PartialJsonString(
-            json!({"method": "leantime.rpc.tickets.patch"}).to_string(),
+            json!({"method": "leantime.rpc.tickets.patchTicket", "params": {
+                "id": 20, "values": {"headline": "New name"}, "strict": true
+            }})
+            .to_string(),
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
@@ -3080,7 +3079,7 @@ async fn bulk_schedule_execution_carries_timeout_warning() {
     let p = server
         .mock("POST", "/api/jsonrpc")
         .match_body(mockito::Matcher::PartialJsonString(
-            json!({"method": "leantime.rpc.tickets.patch"}).to_string(),
+            json!({"method": "leantime.rpc.tickets.patchTicket"}).to_string(),
         ))
         .expect(19)
         .with_status(200)
@@ -3113,7 +3112,7 @@ async fn bulk_update_execution_envelope_carries_timeout_warning() {
     let p = server
         .mock("POST", "/api/jsonrpc")
         .match_body(mockito::Matcher::PartialJsonString(
-            json!({"method": "leantime.rpc.tickets.patch"}).to_string(),
+            json!({"method": "leantime.rpc.tickets.patchTicket"}).to_string(),
         ))
         .expect(19)
         .with_status(200)
@@ -3137,4 +3136,140 @@ async fn bulk_update_execution_envelope_carries_timeout_warning() {
     assert_eq!(w.len(), 1);
     assert!(w[0].as_str().unwrap().contains("Estimated duration"));
     p.assert();
+}
+
+#[tokio::test]
+async fn bulk_ticket_patches_send_only_supplied_fields_and_report_failure_per_item() {
+    let mut server = Server::new_async().await;
+    for (tool, args, values) in [
+        (
+            "leantime_bulk_update_tickets",
+            json!({"projectId": "5", "updates": [{"ticketId": "17", "tags": "", "milestoneId": null}]}),
+            json!({"tags": "", "milestoneid": null}),
+        ),
+        (
+            "leantime_bulk_schedule_tickets",
+            json!({"projectId": "5", "schedules": [{"ticketId": 17, "sprintId": "4", "editFrom": "2026-09-14", "editTo": ""}]}),
+            json!({"sprint": "4", "editFrom": "2026-09-14", "editTo": ""}),
+        ),
+    ] {
+        let patch = server
+            .mock("POST", "/api/jsonrpc")
+            .match_request(move |request| {
+                let body: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+                body["method"] == "leantime.rpc.tickets.patchTicket"
+                    && body["params"] == json!({"id": 17, "values": values, "strict": true})
+            })
+            .with_body(rpc_ok(json!(false)))
+            .expect(1)
+            .create_async()
+            .await;
+        let (is_error, parsed) = parse(&call(tool, args, &server.url()).await);
+        assert!(!is_error, "{parsed}");
+        assert_eq!(
+            parsed["summary"],
+            json!({"total": 1, "created": 0, "failed": 1})
+        );
+        assert_eq!(
+            parsed["results"][0],
+            json!({"index": 1, "ok": false, "id": "17"})
+        );
+        patch.assert_async().await;
+    }
+}
+
+#[tokio::test]
+async fn legacy_ticket_patch_requires_an_explicit_dispatch_rejection() {
+    for detail in [
+        "Method doesn't exist: patchTicket",
+        "Method is not available via API: patchTicket",
+    ] {
+        let mut server = Server::new_async().await;
+        let native = server
+            .mock("POST", "/api/jsonrpc")
+            .match_body(mockito::Matcher::Json(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "leantime.rpc.tickets.patchTicket",
+                "params": {"id": 17, "values": {"tags": ""}, "strict": true}
+            })))
+            .with_body(
+                json!({"jsonrpc": "2.0", "id": 1, "error": {
+                    "code": -32601, "message": "Method not found", "data": detail
+                }})
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let legacy = server
+            .mock("POST", "/api/jsonrpc")
+            .match_body(mockito::Matcher::Json(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "leantime.rpc.tickets.patch",
+                "params": {"id": "17", "params": {"tags": ""}}
+            })))
+            .with_body(json!({"jsonrpc": "2.0", "id": 2, "result": [true]}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let args = json!({"projectId": "5", "updates": [{"ticketId": "17", "tags": ""}]});
+        let (is_error, parsed) =
+            parse(&call("leantime_bulk_update_tickets", args, &server.url()).await);
+        assert!(!is_error, "{parsed}");
+        assert_eq!(parsed["results"][0]["ok"], true, "{parsed}");
+        native.assert_async().await;
+        legacy.assert_async().await;
+    }
+}
+
+#[tokio::test]
+async fn ticket_patch_does_not_fallback_after_failed_or_ambiguous_responses() {
+    for (status, body, expected_error) in [
+        (401, String::new(), "401"),
+        (403, String::new(), "403"),
+        (504, String::new(), "Ambiguous outcome"),
+        (200, "truncated".into(), "Parse error"),
+        (200, rpc_ok(Value::Null), ""),
+        (200, rpc_ok(json!([])), ""),
+        (200, json!({"jsonrpc": "2.0", "id": 1, "error": {
+            "code": -32001, "message": "Permission denied"
+        }}).to_string(), "Permission denied"),
+        (200, json!({"jsonrpc": "2.0", "id": 1, "error": {
+            "code": -32602, "message": "No fields to update were provided."
+        }}).to_string(), "No fields to update"),
+        (200, json!({"jsonrpc": "2.0", "id": 1, "error": {
+            "code": -32601, "message": "Method not found", "data": "Service doesn't exist: Tickets"
+        }}).to_string(), "Method not found"),
+        (200, json!({"jsonrpc": "2.0", "id": 2, "error": {
+            "code": -32601, "message": "Method not found", "data": "Method doesn't exist: patchTicket"
+        }}).to_string(), "Invalid method rejection response"),
+    ] {
+        let mut server = Server::new_async().await;
+        let native = server
+            .mock("POST", "/api/jsonrpc")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "method": "leantime.rpc.tickets.patchTicket"
+            })))
+            .with_status(status)
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await;
+        let legacy = server
+            .mock("POST", "/api/jsonrpc")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "method": "leantime.rpc.tickets.patch"
+            })))
+            .expect(0)
+            .create_async()
+            .await;
+        let args = json!({"projectId": "5", "schedules": [{"ticketId": "17", "sprintId": "4"}]});
+        let (is_error, parsed) = parse(&call("leantime_bulk_schedule_tickets", args, &server.url()).await);
+        assert!(!is_error, "{parsed}");
+        let result = &parsed["results"][0];
+        assert_eq!(result["ok"], false, "{parsed}");
+        if !expected_error.is_empty() {
+            assert!(result["error"].as_str().unwrap_or("").contains(expected_error), "{parsed}");
+        }
+        native.assert_async().await;
+        legacy.assert_async().await;
+    }
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Ticket and milestone edits, bulk ticket edits, and bulk scheduling use Leantime's public `tickets.patchTicket` JSON-RPC method. Leantime 3.7.3 uses the legacy `tickets.patch` contract after an explicit pre-dispatch method rejection. Updates send only the supplied fields and report success only when Leantime confirms the write.
+
 ## v2.10.1 — 2026-11-19
 
 ### Changed
