@@ -13,8 +13,8 @@ services:
     environment:
       MYSQL_DATABASE: leantime
       MYSQL_USER: leantime
-      MYSQL_PASSWORD: leantime-dev
-      MYSQL_ROOT_PASSWORD: root-dev
+      MYSQL_PASSWORD: ${LEANTIME_DB_PASSWORD:-leantime-dev}
+      MYSQL_ROOT_PASSWORD: ${LEANTIME_DB_ROOT_PASSWORD:-root-dev}
     volumes:
       - leantime-db:/var/lib/mysql
     healthcheck:
@@ -25,21 +25,21 @@ services:
 
   leantime:
     # Parameterized for contract testing: CI runs the exhaustive e2e suite
-    # against both this pinned version (required) and :latest (drift
-    # detection). Local dev gets the pinned default.
+    # against the upstream pin, 3.13.2 and :latest (drift detection).
+    # Local dev gets the upstream pinned default.
     image: ${LEANTIME_IMAGE:-leantime/leantime:3.7.3}
     depends_on:
       leantime-db:
         condition: service_healthy
     ports:
-      - "8090:8080"
+      - "127.0.0.1:${LEANTIME_PORT:-8090}:8080"
     environment:
       LEAN_DB_HOST: leantime-db
       LEAN_DB_USER: leantime
-      LEAN_DB_PASSWORD: leantime-dev
+      LEAN_DB_PASSWORD: ${LEANTIME_DB_PASSWORD:-leantime-dev}
       LEAN_DB_DATABASE: leantime
       LEAN_DB_PORT: "3306"
-      LEAN_SESSION_PASSWORD: "dev-only-session-password-change-me"
+      LEAN_SESSION_PASSWORD: ${LEANTIME_SESSION_PASSWORD:-dev-only-session-password-change-me}
       LEAN_SESSION_SECURE: "false"
       # 10 req/min = Leantime's default — the e2e suite exercises the
       # client's adaptive rate limit retry against the real default.
