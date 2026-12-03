@@ -206,6 +206,11 @@ pub enum ApiError {
         /// The transient 5xx status the instance returned.
         status: u16,
     },
+    /// The response cannot confirm whether a ticket patch was applied.
+    #[error(
+        "Unconfirmed ticket update: invalid JSON-RPC response. Re-read the ticket before retrying."
+    )]
+    UnconfirmedPatchResponse,
     /// Leantime explicitly rejected the creation.
     #[error("Leantime rejected ticket creation: {0}")]
     CreateRejected(String),
@@ -383,20 +388,48 @@ async fn rpc_roundtrip(
         };
     }
 
+    let is_ticket_patch = matches!(
+        body["method"].as_str(),
+        Some("leantime.rpc.tickets.patchTicket" | "leantime.rpc.tickets.patch")
+    );
     let json: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
+        Err(_) if is_ticket_patch => return RoundTrip::Fail(ApiError::UnconfirmedPatchResponse),
         Err(e) => return RoundTrip::Fail(ApiError::Parse(e.to_string())),
     };
 
-    if let Some(err) = json.get("error") {
+    let result = json.get("result");
+    let error = json.get("error");
+    let code = error
+        .and_then(|err| err.get("code"))
+        .and_then(Value::as_i64);
+    let message = error
+        .and_then(|err| err.get("message"))
+        .and_then(Value::as_str);
+    let correlated = json["jsonrpc"] == "2.0" && json.get("id") == body.get("id");
+
+    // Both patch endpoints must correlate success and errors to the write.
+    // An invalid envelope may follow an applied mutation, so it is terminal.
+    if is_ticket_patch
+        && (!correlated
+            || result.is_some() == error.is_some()
+            || (error.is_some() && (code.is_none() || message.is_none())))
+    {
+        return RoundTrip::Fail(ApiError::UnconfirmedPatchResponse);
+    }
+
+    if let Some(err) = error {
+        if code == Some(-32601) && (!correlated || result.is_some()) {
+            return RoundTrip::Fail(ApiError::Parse("Invalid method rejection response".into()));
+        }
         return RoundTrip::Fail(rpc_error(
-            err["code"].as_i64().unwrap_or(0),
-            err["message"].as_str().unwrap_or("?"),
+            code.unwrap_or(0),
+            message.unwrap_or("?"),
             err.get("data").and_then(Value::as_str),
         ));
     }
 
-    RoundTrip::Ok(json.get("result").cloned().unwrap_or(Value::Null))
+    RoundTrip::Ok(result.cloned().unwrap_or(Value::Null))
 }
 
 /// Drive one logical request through the shared retry policy:
@@ -577,6 +610,41 @@ impl LeantimeClient {
         }
         self.progress = progress;
         result
+    }
+
+    /// Apply a partial ticket or milestone update through the public API.
+    pub(crate) async fn patch_ticket(&mut self, id: &str, values: Value) -> Result<bool, ApiError> {
+        let numeric_id = id.parse::<i64>().map_err(|_| {
+            ApiError::Parse(format!("Invalid ticket ID {id:?}: expected an integer"))
+        })?;
+        let result = match self
+            .call(
+                "tickets.patchTicket",
+                json!({ "id": numeric_id, "values": values, "strict": true }),
+            )
+            .await
+        {
+            // These are Leantime dispatcher errors issued before calling the
+            // service. The legacy method is still public on Leantime 3.7.3.
+            Err(ApiError::Rpc {
+                code: -32601,
+                message,
+                data,
+            }) if message == "Method not found"
+                && matches!(
+                    data.as_str(),
+                    " — Method doesn't exist: patchTicket"
+                        | " — Method is not available via API: patchTicket"
+                ) =>
+            {
+                self.call("tickets.patch", json!({ "id": id, "params": values }))
+                    .await?
+            }
+            other => other?,
+        };
+        // Newer Leantime returns a boolean. Older controllers wrap scalars.
+        // Null, empty responses and soft errors cannot confirm a write.
+        Ok(result == json!(true) || result == json!([true]))
     }
 
     /// Create a ticket or milestone and return the ID allocated by Leantime.

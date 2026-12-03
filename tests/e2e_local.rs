@@ -146,6 +146,201 @@ fn id_str(v: &Value) -> String {
 // ---------------------------------------------------------------- the suite
 
 #[tokio::test]
+async fn local_e2e_ticket_patch_persistence() {
+    if std::env::var("LEANTIME_E2E").ok().as_deref() != Some("local") {
+        eprintln!("  ⚠ SKIPPED: set LEANTIME_E2E=local (+ LEANTIME_URL, LEANTIME_API_KEY) to run");
+        return;
+    }
+    let url = std::env::var("LEANTIME_URL").expect("LEANTIME_URL");
+    let key = std::env::var("LEANTIME_API_KEY").expect("LEANTIME_API_KEY");
+    let mut e = E2e::new(&url, &key);
+
+    let project = e.call("leantime_create_project", json!({
+        "name": format!("e2e-patch-{}", jiff::Timestamp::now().as_millisecond()), "clientId": "1"
+    })).await;
+    let pid = e.capture(
+        "projects",
+        ok(&project, "create patch project").parsed["id"].clone(),
+    );
+    let milestone = e.call("leantime_create_milestone", json!({
+        "projectId": pid, "headline": "Patch milestone", "description": "Keep milestone description", "unassigned": true
+    })).await;
+    let mid = e.capture(
+        "tickets",
+        ok(&milestone, "create patch milestone").parsed["id"].clone(),
+    );
+    let parent = e
+        .call(
+            "leantime_create_ticket",
+            json!({
+                "projectId": pid, "headline": "Patch parent", "unassigned": true
+            }),
+        )
+        .await;
+    let parent_id = e.capture(
+        "tickets",
+        ok(&parent, "create patch parent").parsed["id"].clone(),
+    );
+    let ticket = e.call("leantime_create_ticket", json!({
+        "projectId": pid, "headline": "Patch ticket", "type": "task", "description": "To be cleared",
+        "dependingTicketId": parent_id, "milestoneId": mid, "editorId": "1"
+    })).await;
+    let tid = e.capture(
+        "tickets",
+        ok(&ticket, "create patch ticket").parsed["id"].clone(),
+    );
+    let sprint = e.call("leantime_create_sprint", json!({
+        "projectId": pid, "name": "Patch sprint", "startDate": "2026-01-01", "endDate": "2030-12-31"
+    })).await;
+    let sid = id_str(&ok(&sprint, "create patch sprint").parsed["id"]);
+
+    let before = e
+        .call(
+            "leantime_get_ticket",
+            json!({"ticketId": tid, "projectId": pid}),
+        )
+        .await;
+    assert!(ok(&before, "read patch fixture").parsed["description"]
+        .as_str()
+        .unwrap()
+        .contains("To be cleared"));
+
+    let update = e
+        .call(
+            "leantime_update_milestone",
+            json!({
+                "milestoneId": mid, "headline": "Renamed milestone"
+            }),
+        )
+        .await;
+    assert_eq!(
+        ok(&update, "patch milestone").parsed["ok"],
+        true,
+        "{}",
+        update.text
+    );
+    let saved = e
+        .call(
+            "leantime_get_ticket",
+            json!({"ticketId": mid, "projectId": pid}),
+        )
+        .await;
+    let saved = &ok(&saved, "re-read patched milestone").parsed;
+    assert_eq!(saved["headline"], "Renamed milestone");
+    assert_eq!(saved["type"], "milestone");
+    assert_eq!(id_str(&saved["projectId"]), pid);
+    assert!(saved["description"]
+        .as_str()
+        .unwrap()
+        .contains("Keep milestone description"));
+
+    let update = e
+        .call(
+            "leantime_update_ticket",
+            json!({
+                "ticketId": tid, "headline": "Renamed ticket", "description": ""
+            }),
+        )
+        .await;
+    assert_eq!(
+        ok(&update, "patch ticket").parsed["ok"],
+        true,
+        "{}",
+        update.text
+    );
+    let saved = e
+        .call(
+            "leantime_get_ticket",
+            json!({"ticketId": tid, "projectId": pid}),
+        )
+        .await;
+    let saved = &ok(&saved, "re-read patched ticket").parsed;
+    assert_eq!(saved["headline"], "Renamed ticket");
+    // Leantime versions serialize a cleared description as either null or "".
+    assert!(
+        matches!(saved.get("description"), Some(Value::Null)) || saved["description"] == "",
+        "{saved}"
+    );
+
+    let update = e.call("leantime_bulk_update_tickets", json!({
+        "projectId": pid, "updates": [{"ticketId": tid, "headline": "Bulk renamed ticket", "status": 0}]
+    })).await;
+    assert_eq!(
+        ok(&update, "bulk patch ticket").parsed["results"][0]["ok"],
+        true,
+        "{}",
+        update.text
+    );
+    let saved = e
+        .call(
+            "leantime_get_ticket",
+            json!({"ticketId": tid, "projectId": pid}),
+        )
+        .await;
+    let saved = &ok(&saved, "re-read bulk patched ticket").parsed;
+    assert_eq!(saved["headline"], "Bulk renamed ticket");
+    assert_eq!(id_str(&saved["status"]), "0");
+
+    let update = e
+        .call(
+            "leantime_bulk_schedule_tickets",
+            json!({
+                "projectId": pid, "schedules": [{"ticketId": tid, "sprintId": sid}]
+            }),
+        )
+        .await;
+    assert_eq!(
+        ok(&update, "bulk schedule ticket").parsed["results"][0]["ok"],
+        true,
+        "{}",
+        update.text
+    );
+    let saved = e
+        .call(
+            "leantime_get_ticket",
+            json!({"ticketId": tid, "projectId": pid}),
+        )
+        .await;
+    let saved = &ok(&saved, "re-read bulk scheduled ticket").parsed;
+    assert_eq!(id_str(&saved["sprint"]), sid);
+    assert_eq!(saved["headline"], "Bulk renamed ticket");
+    assert!(
+        matches!(saved.get("description"), Some(Value::Null)) || saved["description"] == "",
+        "{saved}"
+    );
+    assert_eq!(saved["type"], "task");
+    assert_eq!(id_str(&saved["status"]), "0");
+    assert_eq!(id_str(&saved["projectId"]), pid);
+    assert_eq!(id_str(&saved["editorId"]), "1");
+    assert_eq!(id_str(&saved["dependingTicketId"]), parent_id);
+    assert_eq!(id_str(&saved["milestoneid"]), mid);
+
+    for id in [&tid, &parent_id, &mid] {
+        e.assert_captured("tickets", id);
+        ok(
+            &e.call(
+                "leantime_delete_ticket",
+                json!({"ticketId": id, "confirm": true}),
+            )
+            .await,
+            "delete patch fixture",
+        );
+    }
+    e.assert_captured("projects", &pid);
+    e.client
+        .lock()
+        .await
+        .call(
+            "projects.editProject",
+            json!({
+                "id": pid, "values": {"name": "e2e-patch-hidden", "state": -1}
+            }),
+        )
+        .await
+        .expect("hide patch project");
+}
+
+#[tokio::test]
 async fn local_e2e_exhaustive() {
     if std::env::var("LEANTIME_E2E").ok().as_deref() != Some("local") {
         eprintln!("  ⚠ SKIPPED: set LEANTIME_E2E=local (+ LEANTIME_URL, LEANTIME_API_KEY) to run");
@@ -351,7 +546,7 @@ async fn local_e2e_exhaustive() {
     assert_eq!(
         upd["ok"],
         json!(true),
-        "update_milestone envelope must report ok — real patch responses are [true], not true: {}",
+        "update_milestone envelope must report ok for a successful patch: {}",
         upd
     );
 
@@ -442,7 +637,7 @@ async fn local_e2e_exhaustive() {
     assert_eq!(
         upd["ok"],
         json!(true),
-        "update_ticket envelope must report ok — real patch responses are [true], not true: {}",
+        "update_ticket envelope must report ok for a successful patch: {}",
         upd
     );
     let t2 = ok(
@@ -738,8 +933,8 @@ async fn local_e2e_exhaustive() {
     assert_eq!(
         bulk["summary"]["created"],
         json!(9),
-        "bulk create summary: {}",
-        bulk["summary"]
+        "bulk create result: {}",
+        bulk
     );
     assert_eq!(bulk["summary"]["failed"], json!(0));
     let mut bulk_ids: Vec<String> = Vec::new();
