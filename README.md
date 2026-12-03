@@ -40,7 +40,7 @@ An example session (abridged):
 - 43 tools: projects, tickets, subtasks, milestones, sprints, comments, time tracking, bulk operations
 - `leantime_project_context` — the whole project picture in one call (progress, health, sprint, milestones), under 4 KB
 - `dryRun: true` on every mutation — same validations, `from → to` diffs on updates, no write requests
-- `idempotencyKey` on creation tools — a retried call with an already-succeeded key replays the original result instead of writing a duplicate
+- `idempotencyKey` on creation tools replays recorded results without another write. Ticket and milestone creation also record returned unconfirmed outcomes, including the per-item report from bulk creation.
 - Result envelopes: structured `truncated` on capped lists, `changed`/`unchanged` diffs on updates — agents see what a call actually did
 - `LEANTIME_MCP_PROFILE=readonly` — a server-wide execution profile that removes write capabilities entirely
 - Backup retention (`LEANTIME_MCP_BACKUP_RETENTION_DAYS`), atomic backup writes, and a restore manifest mapping every old→new id
@@ -51,6 +51,8 @@ An example session (abridged):
 - Deletes confirm-gated; `LEANTIME_MCP_DESTRUCTIVE_POLICY=deny` as an emergency stop
 - Per-instance tool management — disable what you don't use, read-only mode in two commands
 - Markdown → Leantime rich HTML, converted deterministically server-side
+
+The idempotency journal records results after execution. Process interruption before recording, a journal write failure, or concurrent sessions can leave an outcome without a replay entry. Entries expire after seven days by default (`LEANTIME_MCP_IDEMPOTENCY_TTL_DAYS`). After an unconfirmed outcome, check Leantime before attempting another write.
 
 ## Install
 
@@ -231,6 +233,8 @@ Raw HTML in descriptions is escaped before reaching Leantime — it renders as l
 | `leantime_bulk_create_tickets` | Create up to 50 tickets — validated upfront, Markdown converted, per-item results (`dryRun` supported) |
 | `leantime_bulk_update_tickets` | Update up to 50 tickets via patch — per-item results (`dryRun` supported) |
 | `leantime_bulk_schedule_tickets` | Schedule up to 50 tickets (sprint, dates) via patch |
+
+Bulk creation returns one result per item in input order. Items marked `outcome: "unconfirmed"` may already have been created. They count toward `summary.unconfirmed` (present when nonzero) and are excluded from `summary.failed`. Check the project's persisted tickets before retrying an unconfirmed item.
 
 **Backup & context**
 

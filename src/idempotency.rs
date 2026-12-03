@@ -2,18 +2,18 @@
 //! mutation without duplicating it when the first response was lost on
 //! the agent's side (harness timeout, session restart, retry loop).
 //!
-//! Scope (deliberately narrow, documented in the spec): the journal
-//! captures **successful** results only, keyed by an explicit
-//! `idempotencyKey` scoped to (instance, tool, key). It does NOT cover
-//! `Ambiguous` outcomes (a lost server response leaves nothing to
-//! journal — the error still says "verify before retrying").
+//! An explicit `idempotencyKey` scopes replay to the instance and tool.
+//! Alongside successful results, ticket and milestone creation can record
+//! returned unconfirmed outcomes. Bulk ticket creation records the completed
+//! report, including unconfirmed items. Replaying a retained entry sends no
+//! mutation.
 //!
 //! Storage: one JSON file per instance profile (or a fallback file when
 //! the server runs on pure env credentials), written atomically
-//! (temp + rename, 0600). Read-modify-write per operation: concurrent
-//! sessions on the same instance can race (last writer wins) — losing a
-//! journal entry only means a rare duplicate on retry, which is the
-//! status quo without keys.
+//! (temp + rename, 0600). Recording follows execution. A process interruption,
+//! a failed journal write, or a race between concurrent sessions can leave
+//! an operation without an entry. Entries can also expire after the configured
+//! TTL. Reconcile unconfirmed outcomes with Leantime before another write.
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ const DEFAULT_TTL_DAYS: i64 = 7;
 /// Outcome of a journal lookup for a key.
 #[derive(Debug)]
 pub enum Lookup {
-    /// The key succeeded before on the same tool — the cached result.
+    /// The key has a recorded result for the same tool.
     Hit(Value),
     /// The key was used by a DIFFERENT tool — never silently reuse it.
     Mismatch(String),
@@ -133,7 +133,7 @@ pub fn lookup(dir: Option<&Path>, key: &str, tool: &str) -> Lookup {
     }
 }
 
-/// Record a successful result under a key. Fails (actionable message)
+/// Record a replayable result under a key. Fails (actionable message)
 /// when the live-entry cap is reached; a TTL purge runs first so expired
 /// entries free their slots.
 pub fn record(dir: Option<&Path>, key: &str, tool: &str, result: &Value) -> Result<(), String> {

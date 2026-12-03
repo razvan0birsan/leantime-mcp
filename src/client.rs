@@ -251,16 +251,29 @@ struct CreateTicketEnvelope {
     id: u64,
     // Keep an explicit null distinct from an absent field. Serde also rejects
     // repeated envelope fields, which a JSON Value would silently overwrite.
-    #[serde(default, deserialize_with = "present_json_value")]
+    #[serde(default, deserialize_with = "present")]
     result: Option<Value>,
-    #[serde(default, deserialize_with = "present_json_value")]
-    error: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    error: Option<CreateTicketRpcError>,
 }
 
-fn present_json_value<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Value>, D::Error> {
-    serde::Deserialize::deserialize(deserializer).map(Some)
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum CreateTicketRpcError {
+    // The struct variant accepts an object and rejects duplicate error fields.
+    Object {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
+}
+
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 fn ticket_create_envelope(raw: &[u8], request: &Value) -> Result<Value, ApiError> {
@@ -276,20 +289,27 @@ fn ticket_create_envelope(raw: &[u8], request: &Value) -> Result<Value, ApiError
     }
     match (envelope.result, envelope.error) {
         (Some(result), None) => Ok(result),
-        (None, Some(error)) => {
-            let code = error["code"].as_i64().ok_or_else(invalid)?;
-            let message = error["message"].as_str().ok_or_else(invalid)?;
-            Err(rpc_error(&error, code, message))
-        }
+        (
+            None,
+            Some(CreateTicketRpcError::Object {
+                code,
+                message,
+                data,
+            }),
+        ) => Err(rpc_error(
+            code,
+            &message,
+            data.as_ref().and_then(Value::as_str),
+        )),
         _ => Err(invalid()),
     }
 }
 
-fn rpc_error(error: &Value, code: i64, message: &str) -> ApiError {
+fn rpc_error(code: i64, message: &str, data: Option<&str>) -> ApiError {
     ApiError::Rpc {
         code,
         message: message.to_string(),
-        data: match error.get("data").and_then(Value::as_str) {
+        data: match data {
             Some(data) if !data.is_empty() => format!(" — {data}"),
             _ => String::new(),
         },
@@ -402,7 +422,11 @@ async fn rpc_roundtrip(
         if code == Some(-32601) && (!correlated || result.is_some()) {
             return RoundTrip::Fail(ApiError::Parse("Invalid method rejection response".into()));
         }
-        return RoundTrip::Fail(rpc_error(err, code.unwrap_or(0), message.unwrap_or("?")));
+        return RoundTrip::Fail(rpc_error(
+            code.unwrap_or(0),
+            message.unwrap_or("?"),
+            err.get("data").and_then(Value::as_str),
+        ));
     }
 
     RoundTrip::Ok(result.cloned().unwrap_or(Value::Null))
@@ -627,24 +651,20 @@ impl LeantimeClient {
     pub(crate) async fn create_ticket(&mut self, values: Value) -> Result<i64, ApiError> {
         let result = self.call(ADD_TICKET, json!({ "values": values })).await;
         let result = match result {
-            // Dispatcher rejections and the documented authorization and
-            // validation exceptions occur before the insert.
+            // Jsonrpc.php emits parse, invalid-request and method-not-found
+            // errors before invoking the service. In newer Leantime releases,
+            // the catch around the call also maps service exceptions to RPC
+            // errors. Authorization and invalid-params codes can arise there
+            // after the insert, during events or notifications.
             Err(
                 error @ ApiError::Rpc {
-                    code: -32700 | -32602..=-32600 | -32001,
-                    ..
-                },
-            ) => {
-                return Err(error);
-            }
-            Err(
-                error @ ApiError::Http {
-                    status: 400 | 401 | 403 | 404 | 405 | 422,
+                    code: -32700 | -32601..=-32600,
                     ..
                 },
             )
             | Err(error @ ApiError::RateLimit { .. })
             | Err(error @ ApiError::UnconfirmedCreate(_)) => return Err(error),
+            // Other HTTP statuses carry no evidence of where the write stopped.
             Err(error) => return Err(ApiError::UnconfirmedCreate(error.to_string())),
             Ok(result) => result,
         };

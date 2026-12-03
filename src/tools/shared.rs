@@ -12,7 +12,9 @@ pub(super) const MARKDOWN_HINT: &str = "Markdown (## headings, lists, - [ ] chec
 pub(super) const ASSIGNMENT_HINT: &str =
     "You MUST ask the user who to assign to. Pass editorId or unassigned: true.";
 /// Schema description of the `idempotencyKey` parameter (mutation creates).
-pub(super) const IDEMPOTENCY_HINT: &str = "Reuse the same key to safely retry this exact call — a retried call with an already-succeeded key returns the original result without writing again. Generate a fresh key for each new logical operation";
+pub(super) const IDEMPOTENCY_HINT: &str = "Reuse the same key for the same call to replay a retained result without another write. Generate a fresh key for each new logical operation.";
+/// Ticket, milestone and bulk ticket creation also journal returned uncertainty.
+pub(super) const TICKET_CREATION_IDEMPOTENCY_HINT: &str = "Reuse the same key for the same call to replay a retained result, including a returned unconfirmed outcome, without another write. Check persisted tickets before retrying an unconfirmed creation.";
 
 /// Idempotency gate for mutation handlers: `Ok(None)` = proceed (miss or no
 /// key), `Ok(Some(env))` = replay — return it directly, `Err(msg)` =
@@ -41,9 +43,8 @@ pub(super) fn idempotency_check(
     }
 }
 
-/// Record a successful result under the key. Returns a warning string on
-/// journal failure — the mutation succeeded, so a journal issue must not
-/// fail the response.
+/// Record a replayable result under the key. A journal failure is reported
+/// as a warning alongside the original outcome.
 pub(super) fn idempotency_note(
     c: &LeantimeClient,
     key: Option<&str>,
