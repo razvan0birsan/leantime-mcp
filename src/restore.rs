@@ -693,6 +693,7 @@ pub async fn execute_restore(
 
     // 2. Create milestones
     let mut ms_created = 0;
+    let mut unconfirmed_milestones = std::collections::HashSet::new();
     for ms in &milestones {
         let old_id = id_str(&ms["id"]);
         let mut values = json!({
@@ -706,21 +707,16 @@ pub async fn execute_restore(
                 values["description"] = json!(desc);
             }
         }
-        match client
-            .call("tickets.addTicket", json!({"values": values}))
-            .await
-        {
-            Ok(r) => {
-                let new_id = r
-                    .as_array()
-                    .and_then(|a| a.first())
-                    .map(&id_str)
-                    .unwrap_or_default();
-                ms_map.insert(old_id, new_id);
+        match client.create_ticket(values).await {
+            Ok(id) => {
+                ms_map.insert(old_id, id.to_string());
                 ms_created += 1;
             }
             Err(e) => {
                 failures.push(format!("milestone {}: {}", old_id, e));
+                if matches!(e, crate::client::ApiError::UnconfirmedCreate(_)) {
+                    unconfirmed_milestones.insert(old_id);
+                }
             }
         }
     }
@@ -857,6 +853,10 @@ pub async fn execute_restore(
                 ticket_map.insert(old_tid, new_ms_id.clone());
                 continue; // NE PAS créer — déjà fait depuis la section milestones
             }
+            // The milestone may already exist under an unconfirmed ID.
+            if unconfirmed_milestones.contains(&old_tid) {
+                continue;
+            }
             // Milestone not in ms_map (inconsistent backup) — create as ticket + warning
             warnings.push(format!(
                 "milestone ticket {} not found in milestones section — creating as regular ticket",
@@ -871,17 +871,9 @@ pub async fn execute_restore(
             }
         }
 
-        match client
-            .call("tickets.addTicket", json!({"values": values}))
-            .await
-        {
-            Ok(r) => {
-                let new_id = r
-                    .as_array()
-                    .and_then(|a| a.first())
-                    .map(&id_str)
-                    .unwrap_or_default();
-                ticket_map.insert(old_id, new_id);
+        match client.create_ticket(values).await {
+            Ok(id) => {
+                ticket_map.insert(old_id, id.to_string());
                 tickets_created += 1;
             }
             Err(e) => {

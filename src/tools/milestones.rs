@@ -44,7 +44,7 @@ fn h_create_milestone(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Va
         let mut c = cl.lock().await;
         let idem_key = a.get("idempotencyKey").and_then(|v| v.as_str());
         match idempotency_check(&c, idem_key, "leantime_create_milestone") {
-            Ok(Some(replay)) => return ok_result(&replay),
+            Ok(Some(replay)) => return replay_ticket_creation(&replay),
             Ok(None) => {}
             Err(e) => return error_result(&e),
         }
@@ -88,24 +88,7 @@ fn h_create_milestone(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Va
             return dry_run_result(true, vec![], changes, vec![]);
         }
 
-        match c.call("tickets.addTicket", json!({"values": v})).await {
-            Ok(r) => {
-                if is_leantime_error(&r) {
-                    return error_result(&leantime_error_msg(&r));
-                }
-                let id = r.as_array().and_then(|x| x.first()).cloned().unwrap_or(r);
-                let result = json!({ "id": id });
-                if let Some(w) =
-                    idempotency_note(&c, idem_key, "leantime_create_milestone", &result)
-                {
-                    let mut warned = result;
-                    warned["idempotencyWarning"] = json!(w);
-                    return ok_result(&warned);
-                }
-                ok_result(&result)
-            }
-            Err(e) => error_result(&e.to_string()),
-        }
+        create_ticket_result(&mut c, v, idem_key, "leantime_create_milestone").await
     })
 }
 

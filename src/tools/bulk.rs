@@ -3,6 +3,7 @@ use std::pin::Pin;
 
 use serde_json::{json, Value};
 
+use crate::client::ApiError;
 use crate::markdown::markdown_to_html;
 
 use super::shared::*;
@@ -14,7 +15,16 @@ fn bulk_summary(results: Vec<Value>) -> Value {
         .iter()
         .filter(|r| r.get("ok") == Some(&json!(true)))
         .count();
-    json!({ "summary": { "total": total, "created": created, "failed": total - created }, "results": results })
+    let unconfirmed = results
+        .iter()
+        .filter(|r| r["outcome"] == "unconfirmed")
+        .count();
+    let mut counts =
+        json!({ "total": total, "created": created, "failed": total - created - unconfirmed });
+    if unconfirmed > 0 {
+        counts["unconfirmed"] = json!(unconfirmed);
+    }
+    json!({ "summary": counts, "results": results })
 }
 
 fn check_batch_len(len: usize) -> Result<(), String> {
@@ -170,22 +180,13 @@ fn h_bulk_create(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
         for (i, t) in tickets.iter().enumerate() {
             let v = build_create_payload(&pid_num, t);
 
-            match c.call("tickets.addTicket", json!({ "values": v })).await {
-                Ok(r) => {
-                    if let Some(id) = r.as_array().and_then(|x| x.first()) {
-                        let id_str = match id {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
-                        results.push(json!({ "index": i + 1, "ok": true, "id": id_str }));
-                    } else {
-                        results.push(json!({ "index": i + 1, "ok": false, "error": "unexpected API response" }));
-                    }
-                }
-                Err(e) => {
-                    results.push(json!({ "index": i + 1, "ok": false, "error": e.to_string() }))
-                }
-            }
+            results.push(match c.create_ticket(v).await {
+                Ok(id) => json!({ "index": i + 1, "ok": true, "id": id.to_string() }),
+                Err(e @ ApiError::UnconfirmedCreate(_)) => json!({
+                    "index": i + 1, "ok": false, "outcome": "unconfirmed", "error": e.to_string()
+                }),
+                Err(e) => json!({ "index": i + 1, "ok": false, "error": e.to_string() }),
+            });
         }
         let mut summary = bulk_summary(results);
         // Same warning on the execution envelope: even when the client

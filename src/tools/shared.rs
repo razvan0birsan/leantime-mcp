@@ -1,10 +1,10 @@
 //! Cross-domain helpers shared by the tool modules.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use crate::client::LeantimeClient;
+use crate::client::{ApiError, LeantimeClient};
 
-use super::{Handler, Tool, ToolAnnotations};
+use super::{error_result, ok_result, Handler, Tool, ToolAnnotations};
 
 /// The three reusable description fragments used across tool schemas.
 pub(super) const MARKDOWN_HINT: &str = "Markdown (## headings, lists, - [ ] checklists, **bold**, `code`, links) — converted to rich HTML for Leantime's editor";
@@ -52,6 +52,39 @@ pub(super) fn idempotency_note(
 ) -> Option<String> {
     let key = key?;
     crate::idempotency::record(c.idempotency_dir(), key, tool, result).err()
+}
+
+pub(super) fn replay_ticket_creation(replay: &Value) -> Value {
+    match replay["unconfirmedCreation"].as_str() {
+        Some(message) => error_result(message),
+        None => ok_result(replay),
+    }
+}
+
+pub(super) async fn create_ticket_result(
+    client: &mut LeantimeClient,
+    values: Value,
+    key: Option<&str>,
+    tool: &'static str,
+) -> Value {
+    match client.create_ticket(values).await {
+        Ok(id) => {
+            let mut result = json!({ "id": id });
+            if let Some(warning) = idempotency_note(client, key, tool, &result) {
+                result["idempotencyWarning"] = json!(warning);
+            }
+            ok_result(&result)
+        }
+        Err(error @ ApiError::UnconfirmedCreate(_)) => {
+            let mut message = error.to_string();
+            let result = json!({ "unconfirmedCreation": message });
+            if let Some(warning) = idempotency_note(client, key, tool, &result) {
+                message.push_str(&format!(" Idempotency journal: {warning}"));
+            }
+            error_result(&message)
+        }
+        Err(error) => error_result(&error.to_string()),
+    }
 }
 
 /// Rate-limit note shown on bulk tools.

@@ -891,15 +891,19 @@ async fn local_e2e_exhaustive() {
 
     // ================================================================ 6. bulk operations
     println!("— bulk (fresh client to isolate state)");
-    // Direct RPC probe: the array-wrapped-id quirk at API level
+    // Direct RPC probe: capture its ticket for cleanup on both wire contracts
     {
         let mut probe = LeantimeClient::new(&url, &key);
         let direct = probe.call("tickets.addTicket", json!({
             "values": {"headline": "bulk direct probe", "projectId": pid.parse::<i64>().unwrap_or_default(), "editorId": "1"},
         })).await.expect("direct RPC probe");
-        if let Some(arr) = direct.as_array() {
-            e.capture("tickets", arr[0].clone());
+        let id = match &direct {
+            Value::Array(values) if values.len() == 1 => values[0].as_i64(),
+            _ => direct.as_i64(),
         }
+        .filter(|id| *id > 0)
+        .expect("direct RPC must return the allocated ticket ID");
+        e.capture("tickets", json!(id));
     }
 
     let mut bulk_specs = Vec::new();
@@ -1243,4 +1247,176 @@ async fn local_e2e_exhaustive() {
 
     std::env::set_var("LEANTIME_MCP_DESTRUCTIVE_POLICY", "ask");
     println!("✓ e2e exhaustive: all sections green");
+}
+
+#[tokio::test]
+async fn local_e2e_ticket_creation_persistence() {
+    if std::env::var("LEANTIME_E2E").ok().as_deref() != Some("local") {
+        eprintln!("  ⚠ SKIPPED: set LEANTIME_E2E=local (+ LEANTIME_URL, LEANTIME_API_KEY) to run");
+        return;
+    }
+    let url = std::env::var("LEANTIME_URL").expect("LEANTIME_URL");
+    let key = std::env::var("LEANTIME_API_KEY").expect("LEANTIME_API_KEY");
+    let mut e = E2e::new(&url, &key);
+    let project = e.call("leantime_create_project", json!({
+        "name": format!("e2e-create-{}", jiff::Timestamp::now().as_millisecond()), "clientId": "1"
+    })).await;
+    let pid = e.capture(
+        "projects",
+        ok(&project, "create fixture project").parsed["id"].clone(),
+    );
+
+    let milestone = e.call("leantime_create_milestone", json!({
+        "projectId": pid, "headline": "Creation milestone", "description": "Milestone **content**", "unassigned": true
+    })).await;
+    let mid = e.capture(
+        "tickets",
+        ok(&milestone, "create milestone").parsed["id"].clone(),
+    );
+    let single = e.call("leantime_create_ticket", json!({
+        "projectId": pid, "headline": "Creation parent", "description": "Parent **content**",
+        "type": "task", "milestoneId": mid, "editorId": "1"
+    })).await;
+    let parent = e.capture("tickets", ok(&single, "create parent").parsed["id"].clone());
+    let bulk = e.call("leantime_bulk_create_tickets", json!({
+        "projectId": pid, "tickets": [
+            {"headline": "Creation child", "description": "Child **content**", "type": "task",
+             "dependingTicketId": parent, "milestoneId": mid, "unassigned": true},
+            {"headline": "Creation peer", "description": "Peer **content**", "type": "task",
+             "milestoneId": mid, "editorId": "1"}
+        ]
+    })).await;
+    let bulk = &ok(&bulk, "bulk create tickets").parsed;
+    assert_eq!(
+        bulk["summary"],
+        json!({"total": 2, "created": 2, "failed": 0}),
+        "{bulk}"
+    );
+    let results = bulk["results"].as_array().expect("bulk results");
+    assert_eq!(results.len(), 2);
+    for (index, item) in results.iter().enumerate() {
+        assert_eq!(item["index"], index + 1);
+        assert_eq!(item["ok"], true);
+        assert!(item["id"].is_string(), "bulk ID contract: {item}");
+    }
+    let child = e.capture("tickets", results[0]["id"].clone());
+    let peer = e.capture("tickets", results[1]["id"].clone());
+
+    for (id, kind, headline, description) in [
+        (
+            &mid,
+            "milestone",
+            "Creation milestone",
+            "Milestone <strong>content</strong>",
+        ),
+        (
+            &parent,
+            "task",
+            "Creation parent",
+            "Parent <strong>content</strong>",
+        ),
+        (
+            &child,
+            "task",
+            "Creation child",
+            "Child <strong>content</strong>",
+        ),
+        (
+            &peer,
+            "task",
+            "Creation peer",
+            "Peer <strong>content</strong>",
+        ),
+    ] {
+        let saved = e
+            .call(
+                "leantime_get_ticket",
+                json!({"ticketId": id, "projectId": pid}),
+            )
+            .await;
+        let saved = &ok(&saved, "re-read created ticket").parsed;
+        assert_eq!(id_str(&saved["id"]), *id);
+        assert_eq!(id_str(&saved["projectId"]), pid);
+        assert_eq!(saved["headline"], headline);
+        assert_eq!(saved["type"], kind);
+        assert!(
+            saved["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(description),
+            "{saved}"
+        );
+        if id != &mid {
+            assert_eq!(id_str(&saved["milestoneid"]), mid);
+        }
+        if id == &child {
+            assert_eq!(id_str(&saved["dependingTicketId"]), parent);
+        }
+        if id == &parent || id == &peer {
+            assert_eq!(id_str(&saved["editorId"]), "1");
+        }
+    }
+
+    // Reconcile all returned IDs against the isolated project's records.
+    let mut client = e.client.lock().await;
+    let saved = client
+        .call(
+            "tickets.getAll",
+            json!({
+                "searchCriteria": {"currentProject": pid, "type": "task,milestone"}, "limit": 50
+            }),
+        )
+        .await
+        .expect("list project tickets");
+    let mut actual: Vec<String> = saved
+        .as_array()
+        .expect("project ticket rows")
+        .iter()
+        .map(|ticket| id_str(&ticket["id"]))
+        .collect();
+    actual.sort_unstable();
+    let mut expected = vec![mid, parent, child, peer];
+    expected.sort_unstable();
+    assert_eq!(
+        actual, expected,
+        "duplicates or missing rows in project {pid}: {saved}"
+    );
+
+    let probe = client
+        .call(
+            "tickets.addTicket",
+            json!({"values": {
+                "headline": "Creation response probe", "projectId": pid.parse::<i64>().unwrap()
+            }}),
+        )
+        .await
+        .expect("creation response probe");
+    let (contract, id) = match &probe {
+        Value::Array(values) if values.len() == 1 => ("array", values[0].as_i64()),
+        _ => ("scalar", probe.as_i64()),
+    };
+    let id = id
+        .filter(|id| *id > 0)
+        .expect("wire contract must contain a positive integer");
+    if let Ok(expected) = std::env::var("LEANTIME_CREATE_RESPONSE") {
+        assert_eq!(contract, expected);
+    }
+    println!("tickets.addTicket observed result ({contract}): {probe}");
+    let saved = client
+        .call("tickets.getTicket", json!({"id": id}))
+        .await
+        .expect("re-read response probe");
+    assert_eq!(id_str(&saved["id"]), id.to_string());
+    assert_eq!(id_str(&saved["projectId"]), pid);
+    assert_eq!(saved["headline"], "Creation response probe");
+
+    client
+        .call(
+            "projects.editProject",
+            json!({
+                "id": pid, "values": {"name": "e2e-create-hidden", "state": -1}
+            }),
+        )
+        .await
+        .expect("hide creation project");
 }

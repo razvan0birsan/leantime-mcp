@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, uat, validation/package-01a-foundation]
+    branches: [main, uat, validation/package-01a-foundation, validation/package-01b-foundation]
   pull_request:
     branches: [main, uat]
   workflow_dispatch:
@@ -110,7 +110,7 @@ jobs:
       - name: Start disposable Leantime
         run: docker compose up -d
       - name: Record resolved Leantime image
-        run: docker image inspect --format '{{json .RepoDigests}}' "$LEANTIME_IMAGE"
+        run: docker image inspect --format 'tags={{json .RepoTags}} digests={{json .RepoDigests}} image_id={{.Id}}' "$LEANTIME_IMAGE"
       - name: Bootstrap instance
         run: |
           key="$(bash scripts/local-instance-bootstrap.sh)"
@@ -121,6 +121,7 @@ jobs:
       - name: Exhaustive and read-only E2E
         env:
           LEANTIME_E2E: local
+          LEANTIME_CREATE_RESPONSE: ${{ matrix.version == '3.7.3' && 'array' || 'scalar' }}
         run: cargo test --locked --no-fail-fast --test e2e_local --test e2e_readonly -- --nocapture --test-threads=1
       - name: Container status
         if: failure()
