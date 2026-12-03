@@ -337,12 +337,8 @@ fn h_bulk_update(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
                 results.push(json!({ "index": i + 1, "ok": false, "id": tid, "error": "no fields to update" }));
                 continue;
             }
-            match c
-                .call("tickets.patch", json!({ "id": tid, "params": ch }))
-                .await
-            {
-                Ok(r) => {
-                    let ok = mutation_ok(&r);
+            match c.patch_ticket(&tid, ch).await {
+                Ok(ok) => {
                     results.push(json!({ "index": i + 1, "ok": ok, "id": tid }));
                 }
                 Err(e) => results.push(
@@ -391,12 +387,8 @@ fn h_bulk_schedule(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value
                 results.push(json!({ "index": i + 1, "ok": false, "id": tid, "error": "nothing to schedule" }));
                 continue;
             }
-            match c
-                .call("tickets.patch", json!({ "id": tid, "params": ch }))
-                .await
-            {
-                Ok(r) => {
-                    let ok = mutation_ok(&r);
+            match c.patch_ticket(&tid, ch).await {
+                Ok(ok) => {
                     results.push(json!({ "index": i + 1, "ok": ok, "id": tid }));
                 }
                 Err(e) => results.push(
