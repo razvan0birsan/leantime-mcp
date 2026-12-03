@@ -1,16 +1,164 @@
-//! Unit tests for the restore module: topological sort, milestone dedup,
-//! status extraction/mapping.
+//! Restore tests for topological sorting, status mapping and RPC writes.
 
+use leantmcp::client::LeantimeClient;
 use leantmcp::restore::*;
-use serde_json::json;
+use mockito::{Matcher, Server};
+use serde_json::{json, Value};
 
-fn ticket(id: &str, dep: &str, ttype: &str) -> serde_json::Value {
+fn ticket(id: &str, dep: &str, ttype: &str) -> Value {
     json!({
         "id": id,
         "headline": format!("ticket {}", id),
         "type": ttype,
         "dependingTicketId": if dep.is_empty() { json!(0) } else { json!(dep) },
     })
+}
+
+#[tokio::test]
+async fn restore_remaps_confirmed_ids_and_only_attempts_an_unconfirmed_milestone_once() {
+    let mut server = Server::new_async().await;
+    let backup = json!({
+        "milestones": [
+            ticket("10", "", "milestone"),
+            ticket("11", "", "milestone"),
+        ],
+        "tickets": [
+            {"id": "30", "headline": "ticket 30", "type": "task",
+             "dependingTicketId": "20", "milestoneId": "10"},
+            {"id": "40", "headline": "ticket 40", "type": "task",
+             "dependingTicketId": "11", "milestoneid": "11"},
+            ticket("20", "10", "task"),
+            ticket("10", "", "milestone"),
+            ticket("11", "", "milestone"),
+        ]
+    });
+
+    let project = restore_rpc(&mut server, "projects.addProject", json!({}), json!([5])).await;
+    let statuses = restore_rpc(
+        &mut server,
+        "tickets.getStatusLabels",
+        json!({"projectId": "5"}),
+        json!({"0": {"name": "New", "statusType": "NEW"}}),
+    )
+    .await;
+    let milestone = restore_rpc(
+        &mut server,
+        "tickets.addTicket",
+        json!({"values": {"projectId": "5", "headline": "ticket 10", "type": "milestone"}}),
+        json!(110),
+    )
+    .await;
+    // Match any creation for this headline, including a fallback without its milestone type.
+    let unconfirmed = restore_rpc(
+        &mut server,
+        "tickets.addTicket",
+        json!({"values": {"headline": "ticket 11"}}),
+        Value::Null,
+    )
+    .await;
+    let parent = restore_rpc(
+        &mut server,
+        "tickets.addTicket",
+        json!({"values": {"projectId": "5", "headline": "ticket 20", "type": "task",
+                          "dependingTicketId": "110"}}),
+        json!([120]),
+    )
+    .await;
+    let child = restore_rpc(
+        &mut server,
+        "tickets.addTicket",
+        json!({"values": {"projectId": "5", "headline": "ticket 30", "type": "task",
+                          "dependingTicketId": "120", "milestoneid": "110"}}),
+        json!(130),
+    )
+    .await;
+    // This task references the unknown milestone twice. Its actual payload contains neither link.
+    let unlinked = server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(Matcher::PartialJson(json!({
+            "method": "leantime.rpc.tickets.addTicket",
+            "params": {"values": {"headline": "ticket 40"}},
+        })))
+        .match_request(|request| {
+            let request: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+            request["params"]["values"]
+                == json!({"projectId": "5", "headline": "ticket 40", "type": "task"})
+        })
+        .with_body_from_request(restore_reply(json!([140])))
+        .expect(1)
+        .create_async()
+        .await;
+    let verify = restore_rpc(
+        &mut server,
+        "tickets.getAll",
+        json!({"searchCriteria": {"currentProject": "5"}}),
+        json!([{"id": 110}, {"id": 111}, {"id": 120}, {"id": 130}, {"id": 140}]),
+    )
+    .await;
+
+    let mut client = LeantimeClient::new(&server.url(), "test-key");
+    let result = execute_restore(&mut client, &backup, "fixture.json")
+        .await
+        .unwrap();
+
+    assert_eq!(result.new_project_id, "5");
+    assert_eq!(result.milestones_created, 1);
+    assert_eq!(result.tickets_created, 3);
+    assert_eq!(
+        result.id_maps.milestones,
+        [("10".into(), "110".into())].into()
+    );
+    assert_eq!(
+        result.id_maps.tickets,
+        [("10", "110"), ("20", "120"), ("30", "130"), ("40", "140")]
+            .map(|(old, new)| (old.into(), new.into()))
+            .into()
+    );
+    assert_eq!(result.failures.len(), 1, "{:?}", result.failures);
+    assert!(
+        result.failures[0].starts_with("milestone 11: Unconfirmed ticket creation:"),
+        "{:?}",
+        result.failures
+    );
+    for mock in [
+        project,
+        statuses,
+        milestone,
+        unconfirmed,
+        parent,
+        child,
+        unlinked,
+        verify,
+    ] {
+        mock.assert_async().await;
+    }
+}
+
+async fn restore_rpc(
+    server: &mut Server,
+    method: &str,
+    params: Value,
+    result: Value,
+) -> mockito::Mock {
+    server
+        .mock("POST", "/api/jsonrpc")
+        .match_body(Matcher::PartialJson(json!({
+            "method": format!("leantime.rpc.{method}"),
+            "params": params,
+        })))
+        .with_body_from_request(restore_reply(result))
+        .expect(1)
+        .create_async()
+        .await
+}
+
+fn restore_reply(result: Value) -> impl Fn(&mockito::Request) -> Vec<u8> {
+    move |request| {
+        let request: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+        json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+            .to_string()
+            .into_bytes()
+    }
 }
 
 // ---------------------------------------------------------------- topological sort
