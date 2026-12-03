@@ -52,6 +52,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
+      - name: Native macOS release tests
+        if: runner.os == 'macOS' && inputs.revision != 'preview'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup component add clippy --toolchain "$RUST_VERSION"
+          cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
+          cargo test --locked --target "$TARGET"
       - name: Build and verify package
         shell: bash
         env:
@@ -62,6 +71,20 @@ jobs:
         run: |
           cargo build --release --locked --target "$TARGET"
           bash scripts/package-release.sh "$FORK_REVISION" "$TARGET"
+      - name: Native macOS release smoke
+        if: runner.os == 'macOS' && inputs.revision != 'preview'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          LEANTIME_API_KEY: lt_ci_dummy_key_0123456789abcdef
+        run: |
+          binary="target/$TARGET/release/leantmcp"
+          "$binary" --version
+          "$binary" key set
+          "$binary" key show | grep -q 'lt_ci'
+          "$binary" url set https://ci-instance.leantime.test
+          "$binary" url show | grep -q 'ci-instance'
+          python3 scripts/mcp-smoke.py "$binary"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fork-${{ inputs.revision }}-${{ matrix.target }}
