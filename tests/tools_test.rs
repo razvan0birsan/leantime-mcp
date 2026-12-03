@@ -1239,10 +1239,9 @@ async fn bulk_create_partial_failure_summary() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(
-            json!({"jsonrpc": "2.0", "error": {"code": -32602, "message": "boom"}, "id": 3})
-                .to_string(),
-        )
+        .with_body_from_request(ticket_rpc_ok(
+            json!({"type": "error", "msg": "notifications.ticket_save_error_no_headline"}),
+        ))
         .create_async()
         .await;
     let _ok2 = server
@@ -1278,7 +1277,7 @@ async fn bulk_create_partial_failure_summary() {
     assert!(parsed["results"][1]["error"]
         .as_str()
         .unwrap_or("")
-        .contains("boom"));
+        .contains("notifications.ticket_save_error_no_headline"));
 }
 
 #[tokio::test]
@@ -2677,8 +2676,7 @@ async fn idempotency_failed_mutation_does_not_consume_the_key() {
         .match_body(mockito::Matcher::PartialJsonString(
             json!({"method": "leantime.rpc.tickets.addTicket"}).to_string(),
         ))
-        .with_status(422)
-        .with_body("boom")
+        .with_body_from_request(ticket_rpc_ok(json!(false)))
         .expect(1)
         .create_async()
         .await;
@@ -2702,7 +2700,7 @@ async fn idempotency_failed_mutation_does_not_consume_the_key() {
         "failretry",
     )
     .await;
-    assert!(parse(&first).0, "first attempt must fail (HTTP 422)");
+    assert!(parse(&first).0, "first attempt must be rejected");
 
     let second = call_idem("leantime_create_ticket", args, &server.url(), "failretry").await;
     let (is_err, parsed) = parse(&second);
@@ -3257,6 +3255,8 @@ async fn ticket_creation_rejects_malformed_results_and_envelopes() {
             r#"{"jsonrpc":"2.0","id":2,"result":42,"error":null}"#,
             r#"{"jsonrpc":"2.0","id":2,"result":42,"error":{"code":-32602,"message":"invalid"}}"#,
             r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32001}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"error":[-32601,"Method not found",null]}"#,
+            r#"{"jsonrpc":"2.0","id":2,"error":null}"#,
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"forbidden"}}"#,
             r#"{"jsonrpc":"2.0","id":1,"id":2,"result":42}"#,
             r#"{"jsonrpc":"2.0","id":2,"result":43,"result":42}"#,
@@ -3324,14 +3324,20 @@ async fn milestone_create_distinguishes_rejections_from_ambiguous_responses() {
         (
             200,
             r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32001,"message":"forbidden"}}"#,
-            "forbidden",
+            "Unconfirmed ticket creation",
         ),
         (
             200,
             r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"invalid params"}}"#,
-            "invalid params",
+            "Unconfirmed ticket creation",
         ),
-        (401, "Unauthorized", "401 Unauthorized"),
+        (
+            200,
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found","data":null}}"#,
+            "Method not found",
+        ),
+        (401, "Unauthorized", "Unconfirmed ticket creation"),
+        (422, "Unprocessable Content", "Unconfirmed ticket creation"),
         (
             200,
             r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"server error"}}"#,
@@ -3377,41 +3383,56 @@ async fn milestone_create_distinguishes_rejections_from_ambiguous_responses() {
 
 #[tokio::test]
 async fn ticket_creation_replays_an_unconfirmed_write_without_sending_it_again() {
-    let mut server = Server::new_async().await;
-    users_all_mock(&mut server).await;
-    let write = server
-        .mock("POST", "/api/jsonrpc")
-        .match_body(mockito::Matcher::PartialJson(
-            json!({"method": "leantime.rpc.tickets.addTicket"}),
-        ))
-        .with_body(r#"{"jsonrpc":"2.0","id":1,"result":42}"#)
-        .expect(1)
-        .create_async()
-        .await;
-    let args = json!({"projectId": "5", "headline": "Unconfirmed ticket", "unassigned": true, "idempotencyKey": "unknown"});
-    let first = call_idem(
-        "leantime_create_ticket",
-        args.clone(),
-        &server.url(),
-        "unconfirmed-ticket",
-    )
-    .await;
-    let second = call_idem(
-        "leantime_create_ticket",
-        args,
-        &server.url(),
-        "unconfirmed-ticket",
-    )
-    .await;
-    let (is_error, error) = parse(&first);
-    assert!(
-        is_error
-            && error
-                .as_str()
-                .unwrap()
-                .contains("persisted tickets before retrying"),
-        "{first}"
-    );
-    assert_eq!(first, second);
-    write.assert();
+    for (tag, reply, diagnostic) in [
+        (
+            "unconfirmed-ticket-mismatched-id",
+            r#"{"jsonrpc":"2.0","id":1,"result":42}"#,
+            "invalid JSON-RPC response",
+        ),
+        (
+            "unconfirmed-ticket-duplicate-code",
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"code":-32601,"message":"Method not found"}}"#,
+            "invalid JSON-RPC response",
+        ),
+        (
+            "unconfirmed-ticket-duplicate-message",
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"server error","message":"Method not found"}}"#,
+            "invalid JSON-RPC response",
+        ),
+        (
+            "unconfirmed-ticket-authorization",
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32001,"message":"forbidden"}}"#,
+            "forbidden",
+        ),
+        (
+            "unconfirmed-ticket-validation",
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"invalid parameters"}}"#,
+            "invalid parameters",
+        ),
+    ] {
+        let mut server = Server::new_async().await;
+        users_all_mock(&mut server).await;
+        let write = server
+            .mock("POST", "/api/jsonrpc")
+            .match_body(mockito::Matcher::PartialJson(
+                json!({"method": "leantime.rpc.tickets.addTicket"}),
+            ))
+            .with_body(reply)
+            .expect(1)
+            .create_async()
+            .await;
+        let args = json!({"projectId": "5", "headline": "Unconfirmed ticket", "unassigned": true, "idempotencyKey": "unknown"});
+        let first = call_idem("leantime_create_ticket", args.clone(), &server.url(), tag).await;
+        let second = call_idem("leantime_create_ticket", args, &server.url(), tag).await;
+        let (is_error, error) = parse(&first);
+        let message = error.as_str().unwrap();
+        assert!(
+            is_error
+                && message.contains(diagnostic)
+                && message.contains("persisted tickets before retrying"),
+            "{tag}: {first}"
+        );
+        assert_eq!(first, second, "{tag}");
+        write.assert_async().await;
+    }
 }
