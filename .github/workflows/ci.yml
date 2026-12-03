@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, uat]
+    branches: [main, uat, validation/package-01a-foundation]
   pull_request:
     branches: [main, uat]
   workflow_dispatch:
@@ -86,7 +86,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ['3.7.3', '3.13.2', latest]
+        version: ['3.7.3', '3.13.2', '3.17.0', latest]
     env:
       COMPOSE_PROJECT_NAME: leantime-ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
       LEANTIME_IMAGE: leantime/leantime:${{ matrix.version }}
@@ -109,6 +109,8 @@ jobs:
           done
       - name: Start disposable Leantime
         run: docker compose up -d
+      - name: Record resolved Leantime image
+        run: docker image inspect --format '{{json .RepoDigests}}' "$LEANTIME_IMAGE"
       - name: Bootstrap instance
         run: |
           key="$(bash scripts/local-instance-bootstrap.sh)"

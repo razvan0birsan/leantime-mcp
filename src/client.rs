@@ -300,8 +300,18 @@ async fn rpc_roundtrip(
     };
 
     if let Some(err) = json.get("error") {
+        let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+        // A method rejection may authorize a compatibility fallback only
+        // when it is a valid response to the request we just sent.
+        if code == -32601
+            && (json.get("id") != body.get("id")
+                || json["jsonrpc"] != "2.0"
+                || json.get("result").is_some())
+        {
+            return RoundTrip::Fail(ApiError::Parse("Invalid method rejection response".into()));
+        }
         return RoundTrip::Fail(ApiError::Rpc {
-            code: err.get("code").and_then(|c| c.as_i64()).unwrap_or(0),
+            code,
             message: err
                 .get("message")
                 .and_then(|m| m.as_str())
@@ -482,6 +492,41 @@ impl LeantimeClient {
         }
         self.progress = progress;
         result
+    }
+
+    /// Apply a partial ticket or milestone update through the public API.
+    pub(crate) async fn patch_ticket(&mut self, id: &str, values: Value) -> Result<bool, ApiError> {
+        let numeric_id = id.parse::<i64>().map_err(|_| {
+            ApiError::Parse(format!("Invalid ticket ID {id:?}: expected an integer"))
+        })?;
+        let result = match self
+            .call(
+                "tickets.patchTicket",
+                json!({ "id": numeric_id, "values": values, "strict": true }),
+            )
+            .await
+        {
+            // These are Leantime dispatcher errors issued before calling the
+            // service. The legacy method is still public on Leantime 3.7.3.
+            Err(ApiError::Rpc {
+                code: -32601,
+                message,
+                data,
+            }) if message == "Method not found"
+                && matches!(
+                    data.as_str(),
+                    " — Method doesn't exist: patchTicket"
+                        | " — Method is not available via API: patchTicket"
+                ) =>
+            {
+                self.call("tickets.patch", json!({ "id": id, "params": values }))
+                    .await?
+            }
+            other => other?,
+        };
+        // Newer Leantime returns a boolean. Older controllers wrap scalars.
+        // Null, empty responses and soft errors cannot confirm a write.
+        Ok(result == json!(true) || result == json!([true]))
     }
 
     /// Fetch `comments.getComments` for many tickets with bounded concurrency.
