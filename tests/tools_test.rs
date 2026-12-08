@@ -1553,10 +1553,7 @@ async fn bulk_create_partial_failure_summary() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body_from_request(rpc_error_echo(
-            json!({"jsonrpc": "2.0", "error": {"code": -32000, "message": "boom"}, "id": 2})
-                .to_string(),
-        ))
+        .with_body_from_request(rpc_echo(json!({"msg": "boom", "type": "error"})))
         .create_async()
         .await;
     let _ok2 = server
