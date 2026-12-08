@@ -311,3 +311,117 @@ fn new_entity_id_rejects_unparseable_body_with_raw_response() {
     assert!(new_entity_id("3", &json!([])).is_err());
     assert!(new_entity_id("3", &json!({"id": {"nested": true}})).is_err());
 }
+
+// ------------------------------------------------------- restore write safety
+
+#[tokio::test]
+async fn restore_milestone_shared_by_both_collections_is_never_recreated_after_uncertain_write() {
+    use leantmcp::client::LeantimeClient;
+    use mockito::{Matcher, Server};
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+
+    // The mock backend persists the milestone before producing its reply.
+    // Exercise both supported ID formats and ambiguous/invalid results.
+    for (reply, confirmed) in [
+        (json!(42), true),
+        (json!("42"), true),
+        (json!([42]), true),
+        (json!(["42"]), true),
+        (json!({"unexpected": "shape"}), false),
+        (json!(0), false),
+        (json!("not-an-id"), false),
+        (json!([]), false),
+    ] {
+        let mut server = Server::new_async().await;
+        let stored = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let project = server
+            .mock("POST", "/api/jsonrpc")
+            .match_body(Matcher::PartialJson(json!({
+                "method": "leantime.rpc.projects.addProject", "id": 1
+            })))
+            .with_status(200)
+            .with_body(json!({"jsonrpc": "2.0", "id": 1, "result": [7]}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let statuses = server
+            .mock("POST", "/api/jsonrpc")
+            .match_body(Matcher::PartialJson(json!({
+                "method": "leantime.rpc.tickets.getStatusLabels", "id": 2
+            })))
+            .with_status(200)
+            .with_body(json!({
+                "jsonrpc": "2.0", "id": 2,
+                "result": {"0": {"name": "New", "statusType": "NEW"}}
+            }).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let persisted = Arc::clone(&stored);
+        let create = server
+            .mock("POST", "/api/jsonrpc")
+            .match_body(Matcher::PartialJson(json!({
+                "method": "leantime.rpc.tickets.addTicket",
+                "params": {"values": {"headline": "Milestone"}}
+            })))
+            .with_status(200)
+            .with_body_from_request(move |request| {
+                let req: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+                persisted.lock().unwrap().push(json!({
+                    "id": 42, "headline": "Milestone",
+                    "type": req["params"]["values"]["type"]
+                }));
+                json!({"jsonrpc": "2.0", "id": req["id"], "result": reply})
+                    .to_string().into_bytes()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let persisted = Arc::clone(&stored);
+        let verify = server
+            .mock("POST", "/api/jsonrpc")
+            .match_body(Matcher::PartialJson(json!({
+                "method": "leantime.rpc.tickets.getAll"
+            })))
+            .with_status(200)
+            .with_body_from_request(move |request| {
+                let req: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+                let rows = persisted.lock().unwrap().clone();
+                json!({"jsonrpc": "2.0", "id": req["id"], "result": rows})
+                    .to_string().into_bytes()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+
+        let backup = json!({
+            "_meta": {"project": {"name": "Fixture"}},
+            "milestones": [{"id": "9", "headline": "Milestone"}],
+            "tickets": [{"id": "9", "headline": "Milestone", "type": "milestone",
+                         "status": 0, "statusLabel": "New", "statusType": "NEW"}]
+        });
+        let mut client = LeantimeClient::new(&server.url(), "fixture-key");
+        let result = execute_restore(&mut client, &backup, "fixture.json").await.unwrap();
+        project.assert_async().await;
+        statuses.assert_async().await;
+        create.assert_async().await;
+        verify.assert_async().await;
+
+        assert_eq!(stored.lock().unwrap().as_slice(),
+                   &[json!({"id": 42, "headline": "Milestone", "type": "milestone"})]);
+        assert_eq!(result.tickets_created, 0);
+        if confirmed {
+            assert_eq!(result.milestones_created, 1);
+            assert_eq!(result.id_maps.milestones.get("9").map(String::as_str), Some("42"));
+            assert_eq!(result.id_maps.tickets.get("9").map(String::as_str), Some("42"));
+            assert!(result.failures.is_empty());
+        } else {
+            assert_eq!(result.milestones_created, 0);
+            assert!(!result.id_maps.milestones.contains_key("9"));
+            assert!(!result.id_maps.tickets.contains_key("9"));
+            assert_eq!(result.failures.len(), 1);
+            assert!(result.failures[0].contains("Unconfirmed ticket creation"));
+        }
+    }
+}
