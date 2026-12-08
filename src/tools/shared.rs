@@ -43,8 +43,9 @@ pub(super) fn idempotency_check(
     }
 }
 
-/// Record a replayable result under the key. A journal failure is reported
-/// as a warning alongside the original outcome.
+/// Record a successful result under the key. Returns a warning string on
+/// journal failure — the mutation succeeded, so a journal issue must not
+/// fail the response.
 pub(super) fn idempotency_note(
     c: &LeantimeClient,
     key: Option<&str>,
@@ -305,12 +306,31 @@ pub(super) fn leantime_error_msg(v: &Value) -> String {
         .to_string()
 }
 
+/// Extract the newly created entity's id from an `addTicket`/`addProject`
+/// response, tolerating BOTH wire shapes: bare scalar id on Leantime ≥
+/// v3.8.0 (the Jsonrpc `settype` scalar-wrap removal — commit `0ab8dab0`)
+/// and the single-element array wrap on ≤ v3.7.3 (SPEC-012). Anything
+/// else (soft error `{msg, type}`, empty container, missing id) is
+/// `None` — the caller must treat that as a FAILED creation with the raw
+/// response surfaced, never as a silent empty id.
+pub(crate) fn created_id(v: &Value) -> Option<&Value> {
+    let effective = match v {
+        Value::Array(a) if a.len() == 1 => &a[0],
+        _ => v,
+    };
+    match effective {
+        Value::Number(_) | Value::String(_) => Some(effective),
+        _ => None,
+    }
+}
+
 /// Interpret a mutation response as success/failure.
 ///
 /// Leantime's JSON-RPC controller (`app/Domain/Api/Controllers/Jsonrpc.php`)
-/// in older versions funnels service returns through `settype($response, 'array')`,
-/// wrapping scalar success as `[true]` and failure as `[false]`.
-/// Other versions and services can return plain scalars or objects, so
+/// funnels every service return through `settype($response, 'array')`, which
+/// wraps scalars in a single-element array: a successful `tickets.patch`
+/// comes back as `[true]` and a failure as `[false]` — never a bare `true`.
+/// Older/patched versions have also been seen returning plain scalars, so
 /// anything that is neither a Leantime soft error nor a (possibly wrapped)
 /// `false` counts as success.
 pub(super) fn mutation_ok(v: &Value) -> bool {

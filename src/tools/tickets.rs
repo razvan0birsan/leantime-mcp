@@ -388,10 +388,11 @@ fn h_update_ticket(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value
             ("sprintId", "sprint"),
         ];
         let (changed, unchanged) = execute_diff(&a, &ticket, field_map, Some(&sm));
-        match c.patch_ticket(tid, ch).await {
-            Ok(ok) => ok_result(&json!({
-                "ok": ok,
+        match c.patch_ticket_compat(tid, ch).await {
+            Ok((r, api_method)) => ok_result(&json!({
+                "ok": mutation_ok(&r),
                 "id": tid,
+                "apiMethod": api_method,
                 "changed": changed,
                 "unchanged": unchanged,
                 "warnings": unchanged.iter().map(|u| json!({

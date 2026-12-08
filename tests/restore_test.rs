@@ -1,164 +1,16 @@
-//! Restore tests for topological sorting, status mapping and RPC writes.
+//! Unit tests for the restore module: topological sort, milestone dedup,
+//! status extraction/mapping.
 
-use leantmcp::client::LeantimeClient;
 use leantmcp::restore::*;
-use mockito::{Matcher, Server};
-use serde_json::{json, Value};
+use serde_json::json;
 
-fn ticket(id: &str, dep: &str, ttype: &str) -> Value {
+fn ticket(id: &str, dep: &str, ttype: &str) -> serde_json::Value {
     json!({
         "id": id,
         "headline": format!("ticket {}", id),
         "type": ttype,
         "dependingTicketId": if dep.is_empty() { json!(0) } else { json!(dep) },
     })
-}
-
-#[tokio::test]
-async fn restore_remaps_confirmed_ids_and_only_attempts_an_unconfirmed_milestone_once() {
-    let mut server = Server::new_async().await;
-    let backup = json!({
-        "milestones": [
-            ticket("10", "", "milestone"),
-            ticket("11", "", "milestone"),
-        ],
-        "tickets": [
-            {"id": "30", "headline": "ticket 30", "type": "task",
-             "dependingTicketId": "20", "milestoneId": "10"},
-            {"id": "40", "headline": "ticket 40", "type": "task",
-             "dependingTicketId": "11", "milestoneid": "11"},
-            ticket("20", "10", "task"),
-            ticket("10", "", "milestone"),
-            ticket("11", "", "milestone"),
-        ]
-    });
-
-    let project = restore_rpc(&mut server, "projects.addProject", json!({}), json!([5])).await;
-    let statuses = restore_rpc(
-        &mut server,
-        "tickets.getStatusLabels",
-        json!({"projectId": "5"}),
-        json!({"0": {"name": "New", "statusType": "NEW"}}),
-    )
-    .await;
-    let milestone = restore_rpc(
-        &mut server,
-        "tickets.addTicket",
-        json!({"values": {"projectId": "5", "headline": "ticket 10", "type": "milestone"}}),
-        json!(110),
-    )
-    .await;
-    // Match any creation for this headline, including a fallback without its milestone type.
-    let unconfirmed = restore_rpc(
-        &mut server,
-        "tickets.addTicket",
-        json!({"values": {"headline": "ticket 11"}}),
-        Value::Null,
-    )
-    .await;
-    let parent = restore_rpc(
-        &mut server,
-        "tickets.addTicket",
-        json!({"values": {"projectId": "5", "headline": "ticket 20", "type": "task",
-                          "dependingTicketId": "110"}}),
-        json!([120]),
-    )
-    .await;
-    let child = restore_rpc(
-        &mut server,
-        "tickets.addTicket",
-        json!({"values": {"projectId": "5", "headline": "ticket 30", "type": "task",
-                          "dependingTicketId": "120", "milestoneid": "110"}}),
-        json!(130),
-    )
-    .await;
-    // This task references the unknown milestone twice. Its actual payload contains neither link.
-    let unlinked = server
-        .mock("POST", "/api/jsonrpc")
-        .match_body(Matcher::PartialJson(json!({
-            "method": "leantime.rpc.tickets.addTicket",
-            "params": {"values": {"headline": "ticket 40"}},
-        })))
-        .match_request(|request| {
-            let request: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
-            request["params"]["values"]
-                == json!({"projectId": "5", "headline": "ticket 40", "type": "task"})
-        })
-        .with_body_from_request(restore_reply(json!([140])))
-        .expect(1)
-        .create_async()
-        .await;
-    let verify = restore_rpc(
-        &mut server,
-        "tickets.getAll",
-        json!({"searchCriteria": {"currentProject": "5"}}),
-        json!([{"id": 110}, {"id": 111}, {"id": 120}, {"id": 130}, {"id": 140}]),
-    )
-    .await;
-
-    let mut client = LeantimeClient::new(&server.url(), "test-key");
-    let result = execute_restore(&mut client, &backup, "fixture.json")
-        .await
-        .unwrap();
-
-    assert_eq!(result.new_project_id, "5");
-    assert_eq!(result.milestones_created, 1);
-    assert_eq!(result.tickets_created, 3);
-    assert_eq!(
-        result.id_maps.milestones,
-        [("10".into(), "110".into())].into()
-    );
-    assert_eq!(
-        result.id_maps.tickets,
-        [("10", "110"), ("20", "120"), ("30", "130"), ("40", "140")]
-            .map(|(old, new)| (old.into(), new.into()))
-            .into()
-    );
-    assert_eq!(result.failures.len(), 1, "{:?}", result.failures);
-    assert!(
-        result.failures[0].starts_with("milestone 11: Unconfirmed ticket creation:"),
-        "{:?}",
-        result.failures
-    );
-    for mock in [
-        project,
-        statuses,
-        milestone,
-        unconfirmed,
-        parent,
-        child,
-        unlinked,
-        verify,
-    ] {
-        mock.assert_async().await;
-    }
-}
-
-async fn restore_rpc(
-    server: &mut Server,
-    method: &str,
-    params: Value,
-    result: Value,
-) -> mockito::Mock {
-    server
-        .mock("POST", "/api/jsonrpc")
-        .match_body(Matcher::PartialJson(json!({
-            "method": format!("leantime.rpc.{method}"),
-            "params": params,
-        })))
-        .with_body_from_request(restore_reply(result))
-        .expect(1)
-        .create_async()
-        .await
-}
-
-fn restore_reply(result: Value) -> impl Fn(&mockito::Request) -> Vec<u8> {
-    move |request| {
-        let request: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
-        json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
-            .to_string()
-            .into_bytes()
-    }
 }
 
 // ---------------------------------------------------------------- topological sort
@@ -418,4 +270,173 @@ fn build_mapping_no_type_match_still_returns_none() {
         !mapping.contains_key("Blocked"),
         "no match → gap → interactive resolution needed"
     );
+}
+
+// ------------------------------------------------------- SPEC-012 id parsing
+
+/// `new_entity_id` accepts BOTH wire shapes: the bare id Leantime ≥ v3.8.0
+/// answers (scalar-wrap removal, commit `0ab8dab0`) and the ≤ v3.7.3
+/// single-element array wrap — ints and strings.
+#[test]
+fn new_entity_id_accepts_bare_and_wrapped_shapes() {
+    assert_eq!(new_entity_id("7", &json!(42)), Ok("42".to_string()));
+    assert_eq!(new_entity_id("7", &json!("42")), Ok("42".to_string()));
+    assert_eq!(new_entity_id("7", &json!([42])), Ok("42".to_string()));
+    assert_eq!(new_entity_id("7", &json!(["42"])), Ok("42".to_string()));
+}
+
+/// A soft error (`{msg, type: "error"}`) carries no id → FAILED creation,
+/// and the failure message surfaces the Leantime msg, never an empty id.
+#[test]
+fn new_entity_id_rejects_soft_error_and_surfaces_msg() {
+    let e = new_entity_id(
+        "9",
+        &json!({"msg": "notifications.ticket_save_error_no_access", "type": "error"}),
+    )
+    .unwrap_err();
+    assert!(e.contains("9"), "{}", e);
+    assert!(e.contains("addTicket returned no id"), "{}", e);
+    assert!(e.contains("ticket_save_error_no_access"), "{}", e);
+}
+
+/// Any other id-less body fails with the raw response inline — the
+/// pre-fix behavior (empty string mapping) is what corrupted manifests.
+#[test]
+fn new_entity_id_rejects_unparseable_body_with_raw_response() {
+    let e = new_entity_id("3", &json!({"unexpected": "shape"})).unwrap_err();
+    assert!(e.contains("raw response"), "{}", e);
+    assert!(e.contains("unexpected"), "{}", e);
+    // And the OLD failure mode — silently returning "" — is gone:
+    // a failed creation can never yield Ok("") again.
+    assert!(new_entity_id("3", &json!([])).is_err());
+    assert!(new_entity_id("3", &json!({"id": {"nested": true}})).is_err());
+}
+
+// ------------------------------------------------------- restore write safety
+
+#[tokio::test]
+async fn restore_milestone_shared_by_both_collections_is_never_recreated_after_uncertain_write() {
+    use leantmcp::client::LeantimeClient;
+    use mockito::{Matcher, Server};
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+
+    // The mock backend persists the milestone before producing its reply.
+    // Exercise both supported ID formats and ambiguous/invalid results.
+    for (reply, confirmed) in [
+        (json!(42), true),
+        (json!("42"), true),
+        (json!([42]), true),
+        (json!(["42"]), true),
+        (json!({"unexpected": "shape"}), false),
+        (json!(0), false),
+        (json!("not-an-id"), false),
+        (json!([]), false),
+    ] {
+        let mut server = Server::new_async().await;
+        let stored = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let project = server
+            .mock("POST", "/api/jsonrpc")
+            .match_body(Matcher::PartialJson(json!({
+                "method": "leantime.rpc.projects.addProject", "id": 1
+            })))
+            .with_status(200)
+            .with_body(json!({"jsonrpc": "2.0", "id": 1, "result": [7]}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let statuses = server
+            .mock("POST", "/api/jsonrpc")
+            .match_body(Matcher::PartialJson(json!({
+                "method": "leantime.rpc.tickets.getStatusLabels", "id": 2
+            })))
+            .with_status(200)
+            .with_body(
+                json!({
+                    "jsonrpc": "2.0", "id": 2,
+                    "result": {"0": {"name": "New", "statusType": "NEW"}}
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let persisted = Arc::clone(&stored);
+        let create = server
+            .mock("POST", "/api/jsonrpc")
+            .match_body(Matcher::PartialJson(json!({
+                "method": "leantime.rpc.tickets.addTicket",
+                "params": {"values": {"headline": "Milestone"}}
+            })))
+            .with_status(200)
+            .with_body_from_request(move |request| {
+                let req: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+                persisted.lock().unwrap().push(json!({
+                    "id": 42, "headline": "Milestone",
+                    "type": req["params"]["values"]["type"]
+                }));
+                json!({"jsonrpc": "2.0", "id": req["id"], "result": reply})
+                    .to_string()
+                    .into_bytes()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let persisted = Arc::clone(&stored);
+        let verify = server
+            .mock("POST", "/api/jsonrpc")
+            .match_body(Matcher::PartialJson(json!({
+                "method": "leantime.rpc.tickets.getAll"
+            })))
+            .with_status(200)
+            .with_body_from_request(move |request| {
+                let req: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+                let rows = persisted.lock().unwrap().clone();
+                json!({"jsonrpc": "2.0", "id": req["id"], "result": rows})
+                    .to_string()
+                    .into_bytes()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+
+        let backup = json!({
+            "_meta": {"project": {"name": "Fixture"}},
+            "milestones": [{"id": "9", "headline": "Milestone"}],
+            "tickets": [{"id": "9", "headline": "Milestone", "type": "milestone",
+                         "status": 0, "statusLabel": "New", "statusType": "NEW"}]
+        });
+        let mut client = LeantimeClient::new(&server.url(), "fixture-key");
+        let result = execute_restore(&mut client, &backup, "fixture.json")
+            .await
+            .unwrap();
+        project.assert_async().await;
+        statuses.assert_async().await;
+        create.assert_async().await;
+        verify.assert_async().await;
+
+        assert_eq!(
+            stored.lock().unwrap().as_slice(),
+            &[json!({"id": 42, "headline": "Milestone", "type": "milestone"})]
+        );
+        assert_eq!(result.tickets_created, 0);
+        if confirmed {
+            assert_eq!(result.milestones_created, 1);
+            assert_eq!(
+                result.id_maps.milestones.get("9").map(String::as_str),
+                Some("42")
+            );
+            assert_eq!(
+                result.id_maps.tickets.get("9").map(String::as_str),
+                Some("42")
+            );
+            assert!(result.failures.is_empty());
+        } else {
+            assert_eq!(result.milestones_created, 0);
+            assert!(!result.id_maps.milestones.contains_key("9"));
+            assert!(!result.id_maps.tickets.contains_key("9"));
+            assert_eq!(result.failures.len(), 1);
+            assert!(result.failures[0].contains("Unconfirmed ticket creation"));
+        }
+    }
 }

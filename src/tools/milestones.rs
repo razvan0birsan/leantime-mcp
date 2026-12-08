@@ -198,10 +198,11 @@ fn h_update_milestone(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Va
         let (changed, unchanged) = execute_diff(&a, &ms, field_map, Some(&sm));
         // quickUpdateMilestone reads projectId from the session (unset for API
         // keys) — use the safe generic ticket patch instead.
-        match c.patch_ticket(mid, ch).await {
-            Ok(ok) => ok_result(&json!({
-                "ok": ok,
+        match c.patch_ticket_compat(mid, ch).await {
+            Ok((r, api_method)) => ok_result(&json!({
+                "ok": mutation_ok(&r),
                 "id": mid,
+                "apiMethod": api_method,
                 "changed": changed,
                 "unchanged": unchanged,
                 "warnings": unchanged.iter().map(|u| json!({
