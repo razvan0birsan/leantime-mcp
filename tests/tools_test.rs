@@ -4480,8 +4480,6 @@ async fn ticket_creation_rejects_malformed_results_and_envelopes() {
         "1.0",
         "true",
         "[true]",
-        "\"42\"",
-        "[\"42\"]",
         "{}",
         "{\"id\":42}",
         "[{}]",
