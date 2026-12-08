@@ -351,10 +351,13 @@ async fn restore_milestone_shared_by_both_collections_is_never_recreated_after_u
                 "method": "leantime.rpc.tickets.getStatusLabels", "id": 2
             })))
             .with_status(200)
-            .with_body(json!({
-                "jsonrpc": "2.0", "id": 2,
-                "result": {"0": {"name": "New", "statusType": "NEW"}}
-            }).to_string())
+            .with_body(
+                json!({
+                    "jsonrpc": "2.0", "id": 2,
+                    "result": {"0": {"name": "New", "statusType": "NEW"}}
+                })
+                .to_string(),
+            )
             .expect(1)
             .create_async()
             .await;
@@ -373,7 +376,8 @@ async fn restore_milestone_shared_by_both_collections_is_never_recreated_after_u
                     "type": req["params"]["values"]["type"]
                 }));
                 json!({"jsonrpc": "2.0", "id": req["id"], "result": reply})
-                    .to_string().into_bytes()
+                    .to_string()
+                    .into_bytes()
             })
             .expect(1)
             .create_async()
@@ -389,7 +393,8 @@ async fn restore_milestone_shared_by_both_collections_is_never_recreated_after_u
                 let req: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
                 let rows = persisted.lock().unwrap().clone();
                 json!({"jsonrpc": "2.0", "id": req["id"], "result": rows})
-                    .to_string().into_bytes()
+                    .to_string()
+                    .into_bytes()
             })
             .expect(1)
             .create_async()
@@ -402,19 +407,29 @@ async fn restore_milestone_shared_by_both_collections_is_never_recreated_after_u
                          "status": 0, "statusLabel": "New", "statusType": "NEW"}]
         });
         let mut client = LeantimeClient::new(&server.url(), "fixture-key");
-        let result = execute_restore(&mut client, &backup, "fixture.json").await.unwrap();
+        let result = execute_restore(&mut client, &backup, "fixture.json")
+            .await
+            .unwrap();
         project.assert_async().await;
         statuses.assert_async().await;
         create.assert_async().await;
         verify.assert_async().await;
 
-        assert_eq!(stored.lock().unwrap().as_slice(),
-                   &[json!({"id": 42, "headline": "Milestone", "type": "milestone"})]);
+        assert_eq!(
+            stored.lock().unwrap().as_slice(),
+            &[json!({"id": 42, "headline": "Milestone", "type": "milestone"})]
+        );
         assert_eq!(result.tickets_created, 0);
         if confirmed {
             assert_eq!(result.milestones_created, 1);
-            assert_eq!(result.id_maps.milestones.get("9").map(String::as_str), Some("42"));
-            assert_eq!(result.id_maps.tickets.get("9").map(String::as_str), Some("42"));
+            assert_eq!(
+                result.id_maps.milestones.get("9").map(String::as_str),
+                Some("42")
+            );
+            assert_eq!(
+                result.id_maps.tickets.get("9").map(String::as_str),
+                Some("42")
+            );
             assert!(result.failures.is_empty());
         } else {
             assert_eq!(result.milestones_created, 0);
