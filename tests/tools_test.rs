@@ -764,7 +764,9 @@ async fn add_comment_passes_father_reply_param() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body_from_request(rpc_echo(json!({"id": "9", "type": "task", "headline": "T"})))
+        .with_body_from_request(rpc_echo(
+            json!({"id": "9", "type": "task", "headline": "T"}),
+        ))
         .create_async()
         .await;
 
@@ -1136,7 +1138,9 @@ async fn update_ticket_sends_only_changed_fields() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body_from_request(rpc_echo(json!({"3": {"name": "Done", "statusType": "DONE"}})))
+        .with_body_from_request(rpc_echo(
+            json!({"3": {"name": "Done", "statusType": "DONE"}}),
+        ))
         .create_async()
         .await;
     let m = server
@@ -1198,7 +1202,9 @@ async fn update_ticket_patch_wrapped_false_reports_ok_false() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body_from_request(rpc_echo(json!({"3": {"name": "Done", "statusType": "DONE"}})))
+        .with_body_from_request(rpc_echo(
+            json!({"3": {"name": "Done", "statusType": "DONE"}}),
+        ))
         .create_async()
         .await;
     let m = server
@@ -1249,7 +1255,9 @@ async fn update_ticket_soft_error_reports_ok_false() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body_from_request(rpc_echo(json!({"3": {"name": "Done", "statusType": "DONE"}})))
+        .with_body_from_request(rpc_echo(
+            json!({"3": {"name": "Done", "statusType": "DONE"}}),
+        ))
         .create_async()
         .await;
     let _m = server
@@ -1618,7 +1626,9 @@ async fn add_comment_recovers_from_post_insert_notification_crash() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body_from_request(rpc_echo(json!({"id": "9", "type": "task", "headline": "T"})))
+        .with_body_from_request(rpc_echo(
+            json!({"id": "9", "type": "task", "headline": "T"}),
+        ))
         .create_async()
         .await;
 
@@ -2304,7 +2314,9 @@ async fn dry_run_update_ticket_same_value_warns() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body_from_request(rpc_echo(json!({"id": "123", "projectId": "3", "status": 3})))
+        .with_body_from_request(rpc_echo(
+            json!({"id": "123", "projectId": "3", "status": 3}),
+        ))
         .create_async()
         .await;
     let _st = server
@@ -2314,7 +2326,9 @@ async fn dry_run_update_ticket_same_value_warns() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body_from_request(rpc_echo(json!({"3": {"name": "Done", "statusType": "DONE"}})))
+        .with_body_from_request(rpc_echo(
+            json!({"3": {"name": "Done", "statusType": "DONE"}}),
+        ))
         .create_async()
         .await;
 
@@ -2694,7 +2708,9 @@ async fn list_tickets_notes_truncation_at_cap() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body_from_request(rpc_echo(json!({"3": {"name": "Done", "statusType": "DONE"}})))
+        .with_body_from_request(rpc_echo(
+            json!({"3": {"name": "Done", "statusType": "DONE"}}),
+        ))
         .create_async()
         .await;
 
@@ -2845,7 +2861,9 @@ async fn list_tickets_magic_done_passes_through() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body_from_request(rpc_echo(json!({"0": {"name": "Done", "statusType": "DONE"}})))
+        .with_body_from_request(rpc_echo(
+            json!({"0": {"name": "Done", "statusType": "DONE"}}),
+        ))
         .create_async()
         .await;
     let m = server
@@ -3307,6 +3325,17 @@ fn rpc_err(code: i64, message: &str) -> String {
 
 /// Same, with a `data` field — the 3.7.3 wire shape splits the refusal:
 /// message="Method not found", data="Method doesn't exist: patchTicket".
+fn rpc_error_echo(response: String) -> impl Fn(&mockito::Request) -> Vec<u8> + Send + Sync + 'static {
+    let template: Value = serde_json::from_str(&response).expect("valid mock RPC response");
+    move |request| {
+        let body = request.body().expect("JSON-RPC request body is available");
+        let req: Value = serde_json::from_slice(body).expect("valid JSON-RPC request");
+        let mut reply = template.clone();
+        reply["id"] = req["id"].clone();
+        reply.to_string().into_bytes()
+    }
+}
+
 fn rpc_err_data(code: i64, message: &str, data: &str) -> String {
     json!({"jsonrpc": "2.0", "error": {"code": code, "message": message, "data": data}, "id": 1})
         .to_string()
@@ -3426,7 +3455,7 @@ async fn patch_route_is_probed_once_then_memoized_per_client() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_err(-32601, "Method doesn't exist: patchTicket"))
+        .with_body_from_request(rpc_error_echo(rpc_err(-32601, "Method doesn't exist: patchTicket")))
         .expect(1)
         .create_async()
         .await;
@@ -3478,10 +3507,10 @@ async fn update_ticket_other_32601_propagates_without_fallback() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_err(
+        .with_body_from_request(rpc_error_echo(rpc_err(
             -32601,
             "Method is not available via API: getAllCallbacks",
-        ))
+        )))
         .expect(1)
         .create_async()
         .await;
@@ -3539,11 +3568,11 @@ async fn update_ticket_stale_legacy_route_self_heals_after_upgrade() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_err_data(
+        .with_body_from_request(rpc_error_echo(rpc_err_data(
             -32601,
             "Method not found",
             "Method doesn't exist: patchTicket",
-        ))
+        )))
         .expect(1)
         .create_async()
         .await;
@@ -3567,11 +3596,11 @@ async fn update_ticket_stale_legacy_route_self_heals_after_upgrade() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_err_data(
+        .with_body_from_request(rpc_error_echo(rpc_err_data(
             -32601,
             "Method not found",
             "Method is not available via API: patch",
-        ))
+        )))
         .expect(1)
         .create_async()
         .await;
@@ -3671,11 +3700,11 @@ async fn update_ticket_self_heal_retry_failure_propagates_without_loop() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_err_data(
+        .with_body_from_request(rpc_error_echo(rpc_err_data(
             -32601,
             "Method not found",
             "Method doesn't exist: patchTicket",
-        ))
+        )))
         .expect(1)
         .create_async()
         .await;
@@ -3697,11 +3726,11 @@ async fn update_ticket_self_heal_retry_failure_propagates_without_loop() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_err_data(
+        .with_body_from_request(rpc_error_echo(rpc_err_data(
             -32601,
             "Method not found",
             "Method is not available via API: patch",
-        ))
+        )))
         .expect(1)
         .create_async()
         .await;
@@ -3712,7 +3741,7 @@ async fn update_ticket_self_heal_retry_failure_propagates_without_loop() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_err(-32602, "Invalid params"))
+        .with_body_from_request(rpc_error_echo(rpc_err(-32602, "Invalid params")))
         .expect(1)
         .create_async()
         .await;
@@ -3796,11 +3825,11 @@ async fn update_ticket_legacy_other_32601_propagates_without_flip() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_err_data(
+        .with_body_from_request(rpc_error_echo(rpc_err_data(
             -32601,
             "Method not found",
             "Method doesn't exist: patchTicket",
-        ))
+        )))
         .expect(1)
         .create_async()
         .await;
@@ -3811,7 +3840,7 @@ async fn update_ticket_legacy_other_32601_propagates_without_flip() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_err(-32601, "Method doesn't exist: patch"))
+        .with_body_from_request(rpc_error_echo(rpc_err(-32601, "Method doesn't exist: patch")))
         .expect(2) // BOTH updates stay on the legacy route — memo not flipped
         .create_async()
         .await;
@@ -3927,10 +3956,10 @@ async fn update_ticket_validation_rpc_error_is_error_result_without_memo() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_err(
+        .with_body_from_request(rpc_error_echo(rpc_err(
             -32000,
             "ValidationException: dateToFinish is not a valid date",
-        ))
+        )))
         .expect(2)
         .create_async()
         .await;
@@ -4101,11 +4130,11 @@ async fn bulk_update_legacy_summary_reports_route_that_wrote() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_err_data(
+        .with_body_from_request(rpc_error_echo(rpc_err_data(
             -32601,
             "Method not found",
             "Method doesn't exist: patchTicket",
-        ))
+        )))
         .expect(1)
         .create_async()
         .await;
@@ -4156,11 +4185,11 @@ async fn bulk_update_mixed_route_summary_reports_switch() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_err_data(
+        .with_body_from_request(rpc_error_echo(rpc_err_data(
             -32601,
             "Method not found",
             "Method doesn't exist: patchTicket",
-        ))
+        )))
         .expect(1)
         .create_async()
         .await;
@@ -4184,11 +4213,11 @@ async fn bulk_update_mixed_route_summary_reports_switch() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_err_data(
+        .with_body_from_request(rpc_error_echo(rpc_err_data(
             -32601,
             "Method not found",
             "Method is not available via API: patch",
-        ))
+        )))
         .expect(1)
         .create_async()
         .await;
