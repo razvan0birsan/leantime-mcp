@@ -1,10 +1,10 @@
 //! Cross-domain helpers shared by the tool modules.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use crate::client::LeantimeClient;
+use crate::client::{ApiError, LeantimeClient};
 
-use super::{Handler, Tool, ToolAnnotations};
+use super::{error_result, ok_result, Handler, Tool, ToolAnnotations};
 
 /// The three reusable description fragments used across tool schemas.
 pub(super) const MARKDOWN_HINT: &str = "Markdown (## headings, lists, - [ ] checklists, **bold**, `code`, links) — converted to rich HTML for Leantime's editor";
@@ -12,7 +12,9 @@ pub(super) const MARKDOWN_HINT: &str = "Markdown (## headings, lists, - [ ] chec
 pub(super) const ASSIGNMENT_HINT: &str =
     "You MUST ask the user who to assign to. Pass editorId or unassigned: true.";
 /// Schema description of the `idempotencyKey` parameter (mutation creates).
-pub(super) const IDEMPOTENCY_HINT: &str = "Reuse the same key to safely retry this exact call — a retried call with an already-succeeded key returns the original result without writing again. Generate a fresh key for each new logical operation";
+pub(super) const IDEMPOTENCY_HINT: &str = "Reuse the same key for the same call to replay a retained result without another write. Generate a fresh key for each new logical operation.";
+/// Ticket, milestone and bulk ticket creation also journal returned uncertainty.
+pub(super) const TICKET_CREATION_IDEMPOTENCY_HINT: &str = "Reuse the same key for the same call to replay a retained result, including a returned unconfirmed outcome, without another write. Check persisted tickets before retrying an unconfirmed creation.";
 
 /// Idempotency gate for mutation handlers: `Ok(None)` = proceed (miss or no
 /// key), `Ok(Some(env))` = replay — return it directly, `Err(msg)` =
@@ -52,6 +54,39 @@ pub(super) fn idempotency_note(
 ) -> Option<String> {
     let key = key?;
     crate::idempotency::record(c.idempotency_dir(), key, tool, result).err()
+}
+
+pub(super) fn replay_ticket_creation(replay: &Value) -> Value {
+    match replay["unconfirmedCreation"].as_str() {
+        Some(message) => error_result(message),
+        None => ok_result(replay),
+    }
+}
+
+pub(super) async fn create_ticket_result(
+    client: &mut LeantimeClient,
+    values: Value,
+    key: Option<&str>,
+    tool: &'static str,
+) -> Value {
+    match client.create_ticket(values).await {
+        Ok(id) => {
+            let mut result = json!({ "id": id });
+            if let Some(warning) = idempotency_note(client, key, tool, &result) {
+                result["idempotencyWarning"] = json!(warning);
+            }
+            ok_result(&result)
+        }
+        Err(error @ ApiError::UnconfirmedCreate(_)) => {
+            let mut message = error.to_string();
+            let result = json!({ "unconfirmedCreation": message });
+            if let Some(warning) = idempotency_note(client, key, tool, &result) {
+                message.push_str(&format!(" Idempotency journal: {warning}"));
+            }
+            error_result(&message)
+        }
+        Err(error) => error_result(&error.to_string()),
+    }
 }
 
 /// Rate-limit note shown on bulk tools.
