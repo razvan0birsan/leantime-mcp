@@ -586,6 +586,35 @@ pub fn plan_restore(backup: &Value) -> RestorePlan {
 // Restore (sequential, topological)
 // ---------------------------------------------------------------------------
 
+/// id → string, matching the local convention of `execute_restore`
+/// (`Value::String` cloned verbatim, numbers/bools via `to_string`).
+fn id_to_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Extract the new id of a just-created entity, SPEC-012 semantics:
+/// `addTicket` answers the id BARE on Leantime ≥ v3.8.0 and
+/// array-wrapped on ≤ v3.7.3 — both accepted. A response without an
+/// extractable id is a FAILED creation: `Err` carries the soft-error
+/// `msg` (or the raw body), and the caller must NOT insert an empty
+/// old→new mapping (that is what silently corrupted restore manifests
+/// before this fix).
+pub fn new_entity_id(old_id: &str, response: &Value) -> Result<String, String> {
+    match crate::tools::created_id(response) {
+        Some(id) => Ok(id_to_string(id)),
+        None => {
+            let raw = match response.get("msg").and_then(|m| m.as_str()) {
+                Some(msg) => format!("Leantime error: {msg}"),
+                None => format!("raw response: {response}"),
+            };
+            Err(format!("{old_id}: addTicket returned no id — {raw}"))
+        }
+    }
+}
+
 /// Execute the restore: create all objects in a NEW project.
 /// Uses the rate-limited client; on failure, logs and continues.
 pub async fn execute_restore(
@@ -638,11 +667,14 @@ pub async fn execute_restore(
         .await
         .map_err(|e| format!("Project creation failed: {}", e))?;
 
-    let new_project_id = project_result
-        .as_array()
-        .and_then(|a| a.first())
-        .map(id_str)
-        .unwrap_or_else(|| project_result.to_string());
+    let new_project_id = match crate::tools::created_id(&project_result) {
+        Some(id) => id_str(id),
+        None => {
+            return Err(format!(
+                "Project creation failed: addProject returned no usable id — raw response: {project_result}"
+            ))
+        }
+    };
 
     // 1b. Status analysis and interactive resolution
     let backup_statuses = extract_backup_statuses(backup);
@@ -693,7 +725,6 @@ pub async fn execute_restore(
 
     // 2. Create milestones
     let mut ms_created = 0;
-    let mut unconfirmed_milestones = std::collections::HashSet::new();
     for ms in &milestones {
         let old_id = id_str(&ms["id"]);
         let mut values = json!({
@@ -707,16 +738,19 @@ pub async fn execute_restore(
                 values["description"] = json!(desc);
             }
         }
-        match client.create_ticket(values).await {
-            Ok(id) => {
-                ms_map.insert(old_id, id.to_string());
-                ms_created += 1;
-            }
+        match client
+            .call("tickets.addTicket", json!({"values": values}))
+            .await
+        {
+            Ok(r) => match new_entity_id(&old_id, &r) {
+                Ok(new_id) => {
+                    ms_map.insert(old_id, new_id);
+                    ms_created += 1;
+                }
+                Err(e) => failures.push(format!("milestone {e}")),
+            },
             Err(e) => {
                 failures.push(format!("milestone {}: {}", old_id, e));
-                if matches!(e, crate::client::ApiError::UnconfirmedCreate(_)) {
-                    unconfirmed_milestones.insert(old_id);
-                }
             }
         }
     }
@@ -853,10 +887,6 @@ pub async fn execute_restore(
                 ticket_map.insert(old_tid, new_ms_id.clone());
                 continue; // NE PAS créer — déjà fait depuis la section milestones
             }
-            // The milestone may already exist under an unconfirmed ID.
-            if unconfirmed_milestones.contains(&old_tid) {
-                continue;
-            }
             // Milestone not in ms_map (inconsistent backup) — create as ticket + warning
             warnings.push(format!(
                 "milestone ticket {} not found in milestones section — creating as regular ticket",
@@ -871,11 +901,17 @@ pub async fn execute_restore(
             }
         }
 
-        match client.create_ticket(values).await {
-            Ok(id) => {
-                ticket_map.insert(old_id, id.to_string());
-                tickets_created += 1;
-            }
+        match client
+            .call("tickets.addTicket", json!({"values": values}))
+            .await
+        {
+            Ok(r) => match new_entity_id(&old_id, &r) {
+                Ok(new_id) => {
+                    ticket_map.insert(old_id, new_id);
+                    tickets_created += 1;
+                }
+                Err(e) => failures.push(format!("ticket {e}")),
+            },
             Err(e) => {
                 failures.push(format!("ticket {}: {}", old_id, e));
             }

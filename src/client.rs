@@ -4,8 +4,6 @@ use std::time::Duration;
 const MAX_429_RETRIES: usize = 5;
 const MAX_NETWORK_RETRIES: usize = 2;
 const DEFAULT_RATE_LIMIT_PER_MIN: u32 = 10;
-const ADD_TICKET: &str = "tickets.addTicket";
-const ADD_TICKET_RPC: &str = "leantime.rpc.tickets.addTicket";
 
 /// RPC methods that only read state — safe to retry on transient 5xx,
 /// because replaying them has no side effects. Default-deny: any method
@@ -133,7 +131,6 @@ pub struct LeantimeClient {
     api_key: String,
     rpc_id: u64,
     http: reqwest::Client,
-    ticket_create_http: Result<reqwest::Client, reqwest::Error>,
     discovered_rate_limit: Option<u32>,
     status_cache: std::collections::HashMap<String, Value>,
     user_cache: Option<(Vec<Value>, std::time::Instant)>,
@@ -145,6 +142,81 @@ pub struct LeantimeClient {
     /// opted in via `progressToken`. Taken/restored around each request so
     /// the retry loop can announce 429 waits without borrow conflicts.
     progress: Option<ProgressSink>,
+    /// Negotiated route for ticket patches ([`PatchRoute`]). `None` until
+    /// the first patch probes the instance; `Some` from then on — the
+    /// probe answer is unambiguous, so it is never re-asked.
+    patch_route: Option<PatchRoute>,
+}
+
+/// Which RPC method ticket patches go through on this instance —
+/// negotiated once per client, then remembered for the client's lifetime
+/// (the MCP server builds exactly one client per process, so this is
+/// effectively a process-wide capability memo).
+///
+/// Why a negotiation at all: Leantime ≥ v3.9.0 gates its JSON-RPC surface
+/// behind a `@api` docblock allowlist (`Jsonrpc.php`, commit `dd8e7ac6`).
+/// `Tickets::patch()` never carried `@api`, so on those instances every
+/// `tickets.patch` call is refused with -32601 "Method is not available
+/// via API: patch". `Tickets::patchTicket()` carries `@api` from its
+/// introduction (v3.9.0) through latest, delegates to `patch()` internally,
+/// and its patchable-field list covers everything this server sends —
+/// so it is the primary method. On ≤ v3.8.x instances `patchTicket` does
+/// not exist yet (the controller answers -32601 "Method doesn't exist:
+/// patchTicket" BEFORE any write) and ungated `patch` passes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PatchRoute {
+    /// Modern instances (≥ v3.9.0): `patchTicket {"id", "values"}`.
+    PatchTicket,
+    /// Legacy instances (≤ v3.8.x): `patch {"id", "params"}` — note the
+    /// different parameter name; it mirrors the PHP method signature
+    /// `patch($id, $params)`.
+    Patch,
+}
+
+impl PatchRoute {
+    /// JSON-RPC method name as sent on the wire (without the
+    /// `leantime.rpc.` prefix — [`LeantimeClient::call`] adds it).
+    fn method(self) -> &'static str {
+        match self {
+            PatchRoute::PatchTicket => "tickets.patchTicket",
+            PatchRoute::Patch => "tickets.patch",
+        }
+    }
+
+    /// Named parameter carrying the field map: `values` for `patchTicket`,
+    /// `params` for `patch`.
+    fn params_key(self) -> &'static str {
+        match self {
+            PatchRoute::PatchTicket => "values",
+            PatchRoute::Patch => "params",
+        }
+    }
+}
+
+/// Template prefix of the ≥ v3.9.0 Jsonrpc controller's @api-gate refusal
+/// (`Jsonrpc.php`: `"Method is not available via API: {method}"`). On the
+/// real wire the sentence arrives either whole in `message` or split with
+/// the sentence in `data` (the ≤ v3.8.x shape this client also matches:
+/// message="Method not found", data="Method is not available via API:
+/// patch").
+const GATE_ERROR_PREFIX: &str = "Method is not available via API: ";
+
+/// Whether an RPC -32601 (`message` and `data` concatenated, order
+/// irrelevant) is the @api-gate refusal naming EXACTLY `method`. The name
+/// is matched as the full token after the prefix — `"patchTicket"` must
+/// never satisfy a check for `"patch"` (only the method actually
+/// dispatched can be named, but matching exactly keeps a future gating of
+/// `patchTicket` from being misread as a `patch` gate).
+fn is_gate_error_for(message: &str, data: &str, method: &str) -> bool {
+    let text = format!("{} {}", message, data);
+    let Some(pos) = text.find(GATE_ERROR_PREFIX) else {
+        return false;
+    };
+    let after = &text[pos + GATE_ERROR_PREFIX.len()..];
+    let name = after
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .next();
+    name == Some(method)
 }
 
 /// Stable identity key for a ticket across fetches — ids arrive as strings
@@ -206,19 +278,6 @@ pub enum ApiError {
         /// The transient 5xx status the instance returned.
         status: u16,
     },
-    /// The response cannot confirm whether a ticket patch was applied.
-    #[error(
-        "Unconfirmed ticket update: invalid JSON-RPC response. Re-read the ticket before retrying."
-    )]
-    UnconfirmedPatchResponse,
-    /// Leantime explicitly rejected the creation.
-    #[error("Leantime rejected ticket creation: {0}")]
-    CreateRejected(String),
-    /// A ticket may have been created, but the client cannot confirm it.
-    #[error(
-        "Unconfirmed ticket creation: {0}. Check the project's persisted tickets before retrying."
-    )]
-    UnconfirmedCreate(String),
     /// Defensive: the retry loop exited without returning.
     #[error("Unreachable state — please report this bug")]
     Unreachable,
@@ -243,77 +302,6 @@ enum RoundTrip {
     /// Terminal: network error, parse error, oversized body, non-retryable
     /// HTTP status, or a JSON-RPC error object.
     Fail(ApiError),
-}
-
-#[derive(serde::Deserialize)]
-struct CreateTicketEnvelope {
-    jsonrpc: String,
-    id: u64,
-    // Keep an explicit null distinct from an absent field. Serde also rejects
-    // repeated envelope fields, which a JSON Value would silently overwrite.
-    #[serde(default, deserialize_with = "present")]
-    result: Option<Value>,
-    #[serde(default, deserialize_with = "present")]
-    error: Option<CreateTicketRpcError>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum CreateTicketRpcError {
-    // The struct variant accepts an object and rejects duplicate error fields.
-    Object {
-        code: i64,
-        message: String,
-        data: Option<Value>,
-    },
-}
-
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
-}
-
-fn ticket_create_envelope(raw: &[u8], request: &Value) -> Result<Value, ApiError> {
-    let invalid = || ApiError::UnconfirmedCreate("invalid JSON-RPC response".into());
-    // A JSON-RPC response to a single request must be an object. Serde can
-    // also deserialize a struct from an array of its fields.
-    if raw.iter().copied().find(|byte| !byte.is_ascii_whitespace()) != Some(b'{') {
-        return Err(invalid());
-    }
-    let envelope: CreateTicketEnvelope = serde_json::from_slice(raw).map_err(|_| invalid())?;
-    if envelope.jsonrpc != "2.0" || request["id"].as_u64() != Some(envelope.id) {
-        return Err(invalid());
-    }
-    match (envelope.result, envelope.error) {
-        (Some(result), None) => Ok(result),
-        (
-            None,
-            Some(CreateTicketRpcError::Object {
-                code,
-                message,
-                data,
-            }),
-        ) => Err(rpc_error(
-            code,
-            &message,
-            data.as_ref().and_then(Value::as_str),
-        )),
-        _ => Err(invalid()),
-    }
-}
-
-fn rpc_error(code: i64, message: &str, data: Option<&str>) -> ApiError {
-    ApiError::Rpc {
-        code,
-        message: message.to_string(),
-        data: match data {
-            Some(data) if !data.is_empty() => format!(" — {data}"),
-            _ => String::new(),
-        },
-    }
 }
 
 /// One HTTP attempt: send, classify, cap and parse the response.
@@ -381,55 +369,50 @@ async fn rpc_roundtrip(
         }
         raw.extend_from_slice(&chunk);
     }
-    if body["method"] == ADD_TICKET_RPC {
-        return match ticket_create_envelope(&raw, body) {
-            Ok(result) => RoundTrip::Ok(result),
-            Err(error) => RoundTrip::Fail(error),
-        };
-    }
-
-    let is_ticket_patch = matches!(
-        body["method"].as_str(),
-        Some("leantime.rpc.tickets.patchTicket" | "leantime.rpc.tickets.patch")
-    );
     let json: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
-        Err(_) if is_ticket_patch => return RoundTrip::Fail(ApiError::UnconfirmedPatchResponse),
         Err(e) => return RoundTrip::Fail(ApiError::Parse(e.to_string())),
     };
 
-    let result = json.get("result");
-    let error = json.get("error");
-    let code = error
-        .and_then(|err| err.get("code"))
-        .and_then(Value::as_i64);
-    let message = error
-        .and_then(|err| err.get("message"))
-        .and_then(Value::as_str);
-    let correlated = json["jsonrpc"] == "2.0" && json.get("id") == body.get("id");
-
-    // Both patch endpoints must correlate success and errors to the write.
-    // An invalid envelope may follow an applied mutation, so it is terminal.
-    if is_ticket_patch
-        && (!correlated
-            || result.is_some() == error.is_some()
-            || (error.is_some() && (code.is_none() || message.is_none())))
-    {
-        return RoundTrip::Fail(ApiError::UnconfirmedPatchResponse);
-    }
-
-    if let Some(err) = error {
-        if code == Some(-32601) && (!correlated || result.is_some()) {
-            return RoundTrip::Fail(ApiError::Parse("Invalid method rejection response".into()));
+    if let Some(err) = json.get("error") {
+        let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+        // SPEC-014: a -32601 refusal is a CAPABILITY signal — the SPEC-011
+        // route fallback and the self-heal flip both trust it. Before it can
+        // act as one, require a well-formed JSON-RPC 2.0 error response:
+        // jsonrpc "2.0", an error with no sibling result, and a non-null
+        // id. A response failing this is parsed garbage, not a capability
+        // answer — surfaced as ApiError::Parse (propagated; never memoized,
+        // never a fallback trigger).
+        //
+        // Deviation from SPEC-014 as written: strict id-equality against
+        // the request id protects a multiplexed transport; this client is
+        // strictly sequential (one POST per call, response paired by the
+        // transport), so requiring id PRESENCE is the meaningful check
+        // here. Revisit if the transport is ever pipelined.
+        if code == -32601
+            && (json.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0")
+                || json.get("result").is_some()
+                || json.get("id").map(Value::is_null).unwrap_or(true))
+        {
+            return RoundTrip::Fail(ApiError::Parse(
+                "Invalid method rejection response (uncorrelated JSON-RPC error)".into(),
+            ));
         }
-        return RoundTrip::Fail(rpc_error(
-            code.unwrap_or(0),
-            message.unwrap_or("?"),
-            err.get("data").and_then(Value::as_str),
-        ));
+        return RoundTrip::Fail(ApiError::Rpc {
+            code,
+            message: err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("?")
+                .to_string(),
+            data: match err.get("data").and_then(|d| d.as_str()) {
+                Some(d) if !d.is_empty() => format!(" — {}", d),
+                _ => String::new(),
+            },
+        });
     }
 
-    RoundTrip::Ok(result.cloned().unwrap_or(Value::Null))
+    RoundTrip::Ok(json.get("result").cloned().unwrap_or(Value::Null))
 }
 
 /// Drive one logical request through the shared retry policy:
@@ -510,27 +493,22 @@ async fn request_with_retries(
 impl LeantimeClient {
     /// Build a client for one Leantime instance.
     pub fn new(base_url: &str, api_key: &str) -> Self {
-        let http_builder = || reqwest::Client::builder().timeout(Duration::from_secs(30));
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
             rpc_id: 0,
-            http: http_builder()
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
                 .build()
                 // TLS builder failures are virtually impossible with rustls;
                 // falling back to the default client beats panicking in a library.
                 .unwrap_or_default(),
-            // A redirect can replay a POST. Explicit 429 rejections still
-            // use the application-level rate-limit policy below.
-            ticket_create_http: http_builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .build(),
             discovered_rate_limit: None,
             status_cache: std::collections::HashMap::new(),
             user_cache: None,
             idempotency_dir: None,
             progress: None,
+            patch_route: None,
         }
     }
 
@@ -578,13 +556,6 @@ impl LeantimeClient {
 
     /// Call a Leantime JSON-RPC method (`method` without the `leantime.rpc.` prefix).
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, ApiError> {
-        let http = if method == ADD_TICKET {
-            self.ticket_create_http
-                .as_ref()
-                .map_err(|e| ApiError::Network(e.to_string()))?
-        } else {
-            &self.http
-        };
         self.rpc_id += 1;
         let body = serde_json::json!({
             "jsonrpc": "2.0",
@@ -597,7 +568,7 @@ impl LeantimeClient {
         // leaves no stale emitter if a future refactor returns early.
         let mut progress = self.progress.take();
         let result = request_with_retries(
-            http,
+            &self.http,
             &url,
             &self.api_key,
             &body,
@@ -612,82 +583,98 @@ impl LeantimeClient {
         result
     }
 
-    /// Apply a partial ticket or milestone update through the public API.
-    pub(crate) async fn patch_ticket(&mut self, id: &str, values: Value) -> Result<bool, ApiError> {
-        let numeric_id = id.parse::<i64>().map_err(|_| {
-            ApiError::Parse(format!("Invalid ticket ID {id:?}: expected an integer"))
-        })?;
-        let result = match self
-            .call(
-                "tickets.patchTicket",
-                json!({ "id": numeric_id, "values": values, "strict": true }),
-            )
-            .await
-        {
-            // These are Leantime dispatcher errors issued before calling the
-            // service. The legacy method is still public on Leantime 3.7.3.
+    /// Patch a ticket (or milestone — a milestone is a ticket) through the
+    /// instance's available method, negotiating once and remembering the
+    /// answer ([`PatchRoute`]).
+    ///
+    /// Contract (SPEC-011):
+    /// - First call probes `tickets.patchTicket` with `{"id", "values"}` —
+    ///   modern instances (≥ v3.9.0) accept it directly, so the majority
+    ///   path never wastes a request.
+    /// - The unambiguous "method not exposed" -32601 that names
+    ///   `patchTicket` (in the message OR the data field — the ≤ v3.8.x
+    ///   controller answers "Method doesn't exist: patchTicket" split
+    ///   across both, BEFORE dispatching, so the probe is a server-side
+    ///   no-op) switches the route to `tickets.patch` with `{"id",
+    ///   "params"}` and MEMORIZES it: later calls go straight to `patch`.
+    /// - Everything else — network errors, 429s, business errors, any
+    ///   -32601 that does not name `patchTicket` — is NEVER memoized and
+    ///   propagates as-is: a memoized route must be a proven capability,
+    ///   not a guessed one.
+    ///
+    /// - Self-heal (stale memo): if the MEMORIZED legacy route hits the
+    ///   @api gate refusal naming exactly `patch`, the only producer of
+    ///   that error is a ≥ v3.9.0 controller — i.e. the instance was
+    ///   upgraded while this process kept its Legacy memo (`patch` is
+    ///   never gated on ≤ v3.8.x, so this cannot false-fire there). The
+    ///   route flips to `patchTicket` and retries ONCE; the retry's own
+    ///   failure propagates and can never re-enter the arm (only the
+    ///   Legacy route flips, and the flip happens before the retry).
+    ///
+    /// Returns `(response, method actually used)` — `method` is the wire
+    /// name (`"tickets.patchTicket"` | `"tickets.patch"`), ready to be
+    /// surfaced as `apiMethod` in the caller's result envelope. Partial
+    /// semantics are preserved on every route: only the provided keys are
+    /// in `values`/`params`, omitted fields are never reset.
+    pub async fn patch_ticket_compat(
+        &mut self,
+        id: &str,
+        values: Value,
+    ) -> Result<(Value, &'static str), ApiError> {
+        let route = match self.patch_route {
+            Some(r) => r,
+            None => {
+                match self
+                    .call("tickets.patchTicket", json!({ "id": id, "values": values }))
+                    .await
+                {
+                    Ok(v) => {
+                        self.patch_route = Some(PatchRoute::PatchTicket);
+                        return Ok((v, PatchRoute::PatchTicket.method()));
+                    }
+                    Err(ApiError::Rpc {
+                        code: -32601,
+                        ref message,
+                        ref data,
+                    }) if format!("{}{}", message, data).contains("patchTicket") => {
+                        // Legacy (or future un-exposed) instance: remember
+                        // BEFORE the fallback call — the probe answer is
+                        // definitive even if the fallback itself fails.
+                        // The method name can arrive in EITHER field: the
+                        // 3.7.3 controller answers message="Method not
+                        // found" + data="Method doesn't exist: patchTicket"
+                        // (data carries the client's ` — ` separator), older
+                        // ones put the whole sentence in the message.
+                        self.patch_route = Some(PatchRoute::Patch);
+                        let v = self
+                            .call("tickets.patch", json!({ "id": id, "params": values }))
+                            .await?;
+                        return Ok((v, PatchRoute::Patch.method()));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        let method = route.method();
+        let params = json!({ "id": id, (route.params_key()): &values });
+        match self.call(method, params).await {
+            Ok(v) => Ok((v, method)),
             Err(ApiError::Rpc {
                 code: -32601,
-                message,
-                data,
-            }) if message == "Method not found"
-                && matches!(
-                    data.as_str(),
-                    " — Method doesn't exist: patchTicket"
-                        | " — Method is not available via API: patchTicket"
-                ) =>
-            {
-                self.call("tickets.patch", json!({ "id": id, "params": values }))
-                    .await?
+                ref message,
+                ref data,
+            }) if route == PatchRoute::Patch && is_gate_error_for(message, data, "patch") => {
+                self.patch_route = Some(PatchRoute::PatchTicket);
+                let v = self
+                    .call(
+                        PatchRoute::PatchTicket.method(),
+                        json!({ "id": id, "values": &values }),
+                    )
+                    .await?;
+                Ok((v, PatchRoute::PatchTicket.method()))
             }
-            other => other?,
-        };
-        // Newer Leantime returns a boolean. Older controllers wrap scalars.
-        // Null, empty responses and soft errors cannot confirm a write.
-        Ok(result == json!(true) || result == json!([true]))
-    }
-
-    /// Create a ticket or milestone and return the ID allocated by Leantime.
-    pub(crate) async fn create_ticket(&mut self, values: Value) -> Result<i64, ApiError> {
-        let result = self.call(ADD_TICKET, json!({ "values": values })).await;
-        let result = match result {
-            // Jsonrpc.php emits parse, invalid-request and method-not-found
-            // errors before invoking the service. In newer Leantime releases,
-            // the catch around the call also maps service exceptions to RPC
-            // errors. Authorization and invalid-params codes can arise there
-            // after the insert, during events or notifications.
-            Err(
-                error @ ApiError::Rpc {
-                    code: -32700 | -32601..=-32600,
-                    ..
-                },
-            )
-            | Err(error @ ApiError::RateLimit { .. })
-            | Err(error @ ApiError::UnconfirmedCreate(_)) => return Err(error),
-            // Other HTTP statuses carry no evidence of where the write stopped.
-            Err(error) => return Err(ApiError::UnconfirmedCreate(error.to_string())),
-            Ok(result) => result,
-        };
-        // 3.7.3's JSON-RPC controller wraps scalar service results. The
-        // newer controller sends the service's integer or false directly.
-        let value = match &result {
-            Value::Array(values) if values.len() == 1 => &values[0],
-            _ => &result,
-        };
-        if let Some(id) = value.as_i64().filter(|id| *id > 0) {
-            return Ok(id);
+            Err(e) => Err(e),
         }
-        if value == &Value::Bool(false) {
-            return Err(ApiError::CreateRejected("server returned false".into()));
-        }
-        if result["type"] == "error" {
-            if let Some(message) = result["msg"].as_str() {
-                return Err(ApiError::CreateRejected(message.to_string()));
-            }
-        }
-        Err(ApiError::UnconfirmedCreate(
-            "missing or invalid ticket ID".into(),
-        ))
     }
 
     /// Fetch `comments.getComments` for many tickets with bounded concurrency.

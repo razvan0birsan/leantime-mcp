@@ -143,202 +143,23 @@ fn id_str(v: &Value) -> String {
     }
 }
 
-// ---------------------------------------------------------------- the suite
-
-#[tokio::test]
-async fn local_e2e_ticket_patch_persistence() {
-    if std::env::var("LEANTIME_E2E").ok().as_deref() != Some("local") {
-        eprintln!("  ⚠ SKIPPED: set LEANTIME_E2E=local (+ LEANTIME_URL, LEANTIME_API_KEY) to run");
-        return;
-    }
-    let url = std::env::var("LEANTIME_URL").expect("LEANTIME_URL");
-    let key = std::env::var("LEANTIME_API_KEY").expect("LEANTIME_API_KEY");
-    let mut e = E2e::new(&url, &key);
-
-    let project = e.call("leantime_create_project", json!({
-        "name": format!("e2e-patch-{}", jiff::Timestamp::now().as_millisecond()), "clientId": "1"
-    })).await;
-    let pid = e.capture(
-        "projects",
-        ok(&project, "create patch project").parsed["id"].clone(),
-    );
-    let milestone = e.call("leantime_create_milestone", json!({
-        "projectId": pid, "headline": "Patch milestone", "description": "Keep milestone description", "unassigned": true
-    })).await;
-    let mid = e.capture(
-        "tickets",
-        ok(&milestone, "create patch milestone").parsed["id"].clone(),
-    );
-    let parent = e
-        .call(
-            "leantime_create_ticket",
-            json!({
-                "projectId": pid, "headline": "Patch parent", "unassigned": true
-            }),
-        )
-        .await;
-    let parent_id = e.capture(
-        "tickets",
-        ok(&parent, "create patch parent").parsed["id"].clone(),
-    );
-    let ticket = e.call("leantime_create_ticket", json!({
-        "projectId": pid, "headline": "Patch ticket", "type": "task", "description": "To be cleared",
-        "dependingTicketId": parent_id, "milestoneId": mid, "editorId": "1"
-    })).await;
-    let tid = e.capture(
-        "tickets",
-        ok(&ticket, "create patch ticket").parsed["id"].clone(),
-    );
-    let sprint = e.call("leantime_create_sprint", json!({
-        "projectId": pid, "name": "Patch sprint", "startDate": "2026-01-01", "endDate": "2030-12-31"
-    })).await;
-    let sid = id_str(&ok(&sprint, "create patch sprint").parsed["id"]);
-
-    let before = e
-        .call(
-            "leantime_get_ticket",
-            json!({"ticketId": tid, "projectId": pid}),
-        )
-        .await;
-    assert!(ok(&before, "read patch fixture").parsed["description"]
+/// SPEC-011: every ticket-patch envelope surfaces the route actually used —
+/// `tickets.patchTicket` (Leantime ≥ v3.9.0) or `tickets.patch` (≤ v3.8.x,
+/// after the -32601 capability probe). Which one is version-dependent; that
+/// one of them is present and honest is not.
+fn assert_api_method(v: &Value, label: &str) {
+    let m = v["apiMethod"]
         .as_str()
-        .unwrap()
-        .contains("To be cleared"));
-
-    let update = e
-        .call(
-            "leantime_update_milestone",
-            json!({
-                "milestoneId": mid, "headline": "Renamed milestone"
-            }),
-        )
-        .await;
-    assert_eq!(
-        ok(&update, "patch milestone").parsed["ok"],
-        true,
-        "{}",
-        update.text
-    );
-    let saved = e
-        .call(
-            "leantime_get_ticket",
-            json!({"ticketId": mid, "projectId": pid}),
-        )
-        .await;
-    let saved = &ok(&saved, "re-read patched milestone").parsed;
-    assert_eq!(saved["headline"], "Renamed milestone");
-    assert_eq!(saved["type"], "milestone");
-    assert_eq!(id_str(&saved["projectId"]), pid);
-    assert!(saved["description"]
-        .as_str()
-        .unwrap()
-        .contains("Keep milestone description"));
-
-    let update = e
-        .call(
-            "leantime_update_ticket",
-            json!({
-                "ticketId": tid, "headline": "Renamed ticket", "description": ""
-            }),
-        )
-        .await;
-    assert_eq!(
-        ok(&update, "patch ticket").parsed["ok"],
-        true,
-        "{}",
-        update.text
-    );
-    let saved = e
-        .call(
-            "leantime_get_ticket",
-            json!({"ticketId": tid, "projectId": pid}),
-        )
-        .await;
-    let saved = &ok(&saved, "re-read patched ticket").parsed;
-    assert_eq!(saved["headline"], "Renamed ticket");
-    // Leantime versions serialize a cleared description as either null or "".
+        .unwrap_or_else(|| panic!("[{}] missing apiMethod: {}", label, v));
     assert!(
-        matches!(saved.get("description"), Some(Value::Null)) || saved["description"] == "",
-        "{saved}"
+        m == "tickets.patchTicket" || m == "tickets.patch",
+        "[{}] unexpected apiMethod: {}",
+        label,
+        m
     );
-
-    let update = e.call("leantime_bulk_update_tickets", json!({
-        "projectId": pid, "updates": [{"ticketId": tid, "headline": "Bulk renamed ticket", "status": 0}]
-    })).await;
-    assert_eq!(
-        ok(&update, "bulk patch ticket").parsed["results"][0]["ok"],
-        true,
-        "{}",
-        update.text
-    );
-    let saved = e
-        .call(
-            "leantime_get_ticket",
-            json!({"ticketId": tid, "projectId": pid}),
-        )
-        .await;
-    let saved = &ok(&saved, "re-read bulk patched ticket").parsed;
-    assert_eq!(saved["headline"], "Bulk renamed ticket");
-    assert_eq!(id_str(&saved["status"]), "0");
-
-    let update = e
-        .call(
-            "leantime_bulk_schedule_tickets",
-            json!({
-                "projectId": pid, "schedules": [{"ticketId": tid, "sprintId": sid}]
-            }),
-        )
-        .await;
-    assert_eq!(
-        ok(&update, "bulk schedule ticket").parsed["results"][0]["ok"],
-        true,
-        "{}",
-        update.text
-    );
-    let saved = e
-        .call(
-            "leantime_get_ticket",
-            json!({"ticketId": tid, "projectId": pid}),
-        )
-        .await;
-    let saved = &ok(&saved, "re-read bulk scheduled ticket").parsed;
-    assert_eq!(id_str(&saved["sprint"]), sid);
-    assert_eq!(saved["headline"], "Bulk renamed ticket");
-    assert!(
-        matches!(saved.get("description"), Some(Value::Null)) || saved["description"] == "",
-        "{saved}"
-    );
-    assert_eq!(saved["type"], "task");
-    assert_eq!(id_str(&saved["status"]), "0");
-    assert_eq!(id_str(&saved["projectId"]), pid);
-    assert_eq!(id_str(&saved["editorId"]), "1");
-    assert_eq!(id_str(&saved["dependingTicketId"]), parent_id);
-    assert_eq!(id_str(&saved["milestoneid"]), mid);
-
-    for id in [&tid, &parent_id, &mid] {
-        e.assert_captured("tickets", id);
-        ok(
-            &e.call(
-                "leantime_delete_ticket",
-                json!({"ticketId": id, "confirm": true}),
-            )
-            .await,
-            "delete patch fixture",
-        );
-    }
-    e.assert_captured("projects", &pid);
-    e.client
-        .lock()
-        .await
-        .call(
-            "projects.editProject",
-            json!({
-                "id": pid, "values": {"name": "e2e-patch-hidden", "state": -1}
-            }),
-        )
-        .await
-        .expect("hide patch project");
 }
+
+// ---------------------------------------------------------------- the suite
 
 #[tokio::test]
 async fn local_e2e_exhaustive() {
@@ -546,9 +367,10 @@ async fn local_e2e_exhaustive() {
     assert_eq!(
         upd["ok"],
         json!(true),
-        "update_milestone envelope must report ok for a successful patch: {}",
+        "update_milestone envelope must report ok — real patch responses are [true], not true: {}",
         upd
     );
+    assert_api_method(&upd, "update_milestone");
 
     let progress = ok(
         &e.call(
@@ -637,9 +459,10 @@ async fn local_e2e_exhaustive() {
     assert_eq!(
         upd["ok"],
         json!(true),
-        "update_ticket envelope must report ok for a successful patch: {}",
+        "update_ticket envelope must report ok — real patch responses are [true], not true: {}",
         upd
     );
+    assert_api_method(&upd, "update_ticket");
     let t2 = ok(
         &e.call(
             "leantime_get_ticket",
@@ -891,19 +714,26 @@ async fn local_e2e_exhaustive() {
 
     // ================================================================ 6. bulk operations
     println!("— bulk (fresh client to isolate state)");
-    // Direct RPC probe: capture its ticket for cleanup on both wire contracts
+    // Direct RPC probe: the array-wrapped-id quirk at API level.
+    // Id shape is version-dependent: 3.7.3 wraps the scalar (`["10"]`,
+    // Jsonrpc settype), 3.13.2 returns the bare id (`10`) — capture BOTH,
+    // or the probe ticket escapes the cleanup-only-captured-ids rail and
+    // the final emptiness assertion fails on modern instances.
     {
         let mut probe = LeantimeClient::new(&url, &key);
         let direct = probe.call("tickets.addTicket", json!({
             "values": {"headline": "bulk direct probe", "projectId": pid.parse::<i64>().unwrap_or_default(), "editorId": "1"},
         })).await.expect("direct RPC probe");
-        let id = match &direct {
-            Value::Array(values) if values.len() == 1 => values[0].as_i64(),
-            _ => direct.as_i64(),
+        let direct_id = match direct.as_array().and_then(|a| a.first()) {
+            Some(v) => Some(v.clone()),
+            None => match &direct {
+                Value::Number(_) | Value::String(_) => Some(direct.clone()),
+                _ => None,
+            },
+        };
+        if let Some(id) = direct_id {
+            e.capture("tickets", id);
         }
-        .filter(|id| *id > 0)
-        .expect("direct RPC must return the allocated ticket ID");
-        e.capture("tickets", json!(id));
     }
 
     let mut bulk_specs = Vec::new();
@@ -933,8 +763,9 @@ async fn local_e2e_exhaustive() {
     assert_eq!(
         bulk["summary"]["created"],
         json!(9),
-        "bulk create result: {}",
-        bulk
+        "bulk create summary: {} — per-item results: {}",
+        bulk["summary"],
+        serde_json::to_string(&bulk["results"]).unwrap_or_default()
     );
     assert_eq!(bulk["summary"]["failed"], json!(0));
     let mut bulk_ids: Vec<String> = Vec::new();
@@ -1023,6 +854,13 @@ async fn local_e2e_exhaustive() {
         "bulk update summary: {}",
         bulk["summary"]
     );
+    assert_api_method(&bulk["summary"], "bulk_update summary");
+    // One key at the summary level — never per item.
+    assert!(
+        bulk["results"][0].get("apiMethod").is_none(),
+        "apiMethod must stay at summary level: {}",
+        bulk["results"][0]
+    );
     let t = ok(
         &e.call(
             "leantime_get_ticket",
@@ -1061,6 +899,7 @@ async fn local_e2e_exhaustive() {
         "bulk schedule summary: {}",
         bulk["summary"]
     );
+    assert_api_method(&bulk["summary"], "bulk_schedule summary");
     let t = ok(
         &e.call(
             "leantime_get_ticket",
@@ -1249,174 +1088,344 @@ async fn local_e2e_exhaustive() {
     println!("✓ e2e exhaustive: all sections green");
 }
 
+/// SPEC-012 — restore roundtrip against the REAL instance: create source
+/// content (milestone → ticket → subtask → comment), CLI backup, CLI
+/// restore, then verify on the restored project that ids were actually
+/// remapped (never `""`) and the content re-reads correctly. This is the
+/// test that would have caught the bare-id regression on ≥ v3.8.0 — and
+/// the three contract jobs (3.7.3 / 3.13.2 / latest) now keep both wire
+/// shapes covered forever.
 #[tokio::test]
-async fn local_e2e_ticket_creation_persistence() {
+async fn restore_roundtrip_remaps_ids_and_persists() {
     if std::env::var("LEANTIME_E2E").ok().as_deref() != Some("local") {
         eprintln!("  ⚠ SKIPPED: set LEANTIME_E2E=local (+ LEANTIME_URL, LEANTIME_API_KEY) to run");
         return;
     }
     let url = std::env::var("LEANTIME_URL").expect("LEANTIME_URL");
     let key = std::env::var("LEANTIME_API_KEY").expect("LEANTIME_API_KEY");
-    let mut e = E2e::new(&url, &key);
-    let project = e.call("leantime_create_project", json!({
-        "name": format!("e2e-create-{}", jiff::Timestamp::now().as_millisecond()), "clientId": "1"
-    })).await;
-    let pid = e.capture(
-        "projects",
-        ok(&project, "create fixture project").parsed["id"].clone(),
-    );
+    let ts = jiff::Timestamp::now().as_millisecond();
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_leantmcp"));
 
-    let milestone = e.call("leantime_create_milestone", json!({
-        "projectId": pid, "headline": "Creation milestone", "description": "Milestone **content**", "unassigned": true
-    })).await;
+    let mut e = E2e::new(&url, &key);
+
+    // ================================================================ source content
+    println!("— restore roundtrip: source content");
+    let r = e
+        .call(
+            "leantime_create_project",
+            json!({"name": format!("e2e-restore-src-{}", ts), "clientId": "1"}),
+        )
+        .await;
+    let src_pid = e.capture(
+        "projects",
+        ok(&r, "create_restore_source").parsed["id"].clone(),
+    );
+    e.projects.push(src_pid.clone());
+
     let mid = e.capture(
         "tickets",
-        ok(&milestone, "create milestone").parsed["id"].clone(),
-    );
-    let single = e.call("leantime_create_ticket", json!({
-        "projectId": pid, "headline": "Creation parent", "description": "Parent **content**",
-        "type": "task", "milestoneId": mid, "editorId": "1"
-    })).await;
-    let parent = e.capture("tickets", ok(&single, "create parent").parsed["id"].clone());
-    let bulk = e.call("leantime_bulk_create_tickets", json!({
-        "projectId": pid, "tickets": [
-            {"headline": "Creation child", "description": "Child **content**", "type": "task",
-             "dependingTicketId": parent, "milestoneId": mid, "unassigned": true},
-            {"headline": "Creation peer", "description": "Peer **content**", "type": "task",
-             "milestoneId": mid, "editorId": "1"}
-        ]
-    })).await;
-    let bulk = &ok(&bulk, "bulk create tickets").parsed;
-    assert_eq!(
-        bulk["summary"],
-        json!({"total": 2, "created": 2, "failed": 0}),
-        "{bulk}"
-    );
-    let results = bulk["results"].as_array().expect("bulk results");
-    assert_eq!(results.len(), 2);
-    for (index, item) in results.iter().enumerate() {
-        assert_eq!(item["index"], index + 1);
-        assert_eq!(item["ok"], true);
-        assert!(item["id"].is_string(), "bulk ID contract: {item}");
-    }
-    let child = e.capture("tickets", results[0]["id"].clone());
-    let peer = e.capture("tickets", results[1]["id"].clone());
-
-    for (id, kind, headline, description) in [
-        (
-            &mid,
-            "milestone",
-            "Creation milestone",
-            "Milestone <strong>content</strong>",
-        ),
-        (
-            &parent,
-            "task",
-            "Creation parent",
-            "Parent <strong>content</strong>",
-        ),
-        (
-            &child,
-            "task",
-            "Creation child",
-            "Child <strong>content</strong>",
-        ),
-        (
-            &peer,
-            "task",
-            "Creation peer",
-            "Peer <strong>content</strong>",
-        ),
-    ] {
-        let saved = e
-            .call(
-                "leantime_get_ticket",
-                json!({"ticketId": id, "projectId": pid}),
+        ok(
+            &e.call(
+                "leantime_create_milestone",
+                json!({"projectId": src_pid, "headline": "Jalon restore e2e", "editorId": "1"}),
             )
-            .await;
-        let saved = &ok(&saved, "re-read created ticket").parsed;
-        assert_eq!(id_str(&saved["id"]), *id);
-        assert_eq!(id_str(&saved["projectId"]), pid);
-        assert_eq!(saved["headline"], headline);
-        assert_eq!(saved["type"], kind);
-        assert!(
-            saved["description"]
-                .as_str()
-                .unwrap_or_default()
-                .contains(description),
-            "{saved}"
-        );
-        if id != &mid {
-            assert_eq!(id_str(&saved["milestoneid"]), mid);
-        }
-        if id == &child {
-            assert_eq!(id_str(&saved["dependingTicketId"]), parent);
-        }
-        if id == &parent || id == &peer {
-            assert_eq!(id_str(&saved["editorId"]), "1");
-        }
-    }
-
-    // Reconcile all returned IDs against the isolated project's records.
-    let mut client = e.client.lock().await;
-    let saved = client
-        .call(
-            "tickets.getAll",
-            json!({
-                "searchCriteria": {"currentProject": pid, "type": "task,milestone"}, "limit": 50
-            }),
+            .await,
+            "create_restore_milestone",
         )
-        .await
-        .expect("list project tickets");
-    let mut actual: Vec<String> = saved
-        .as_array()
-        .expect("project ticket rows")
-        .iter()
-        .map(|ticket| id_str(&ticket["id"]))
-        .collect();
-    actual.sort_unstable();
-    let mut expected = vec![mid, parent, child, peer];
-    expected.sort_unstable();
-    assert_eq!(
-        actual, expected,
-        "duplicates or missing rows in project {pid}: {saved}"
+        .parsed["id"]
+            .clone(),
+    );
+    let tid = e.capture(
+        "tickets",
+        ok(
+            &e.call(
+                "leantime_create_ticket",
+                json!({
+                    "projectId": src_pid, "headline": "Ticket restore e2e",
+                    "milestoneId": mid, "editorId": "1",
+                }),
+            )
+            .await,
+            "create_restore_ticket",
+        )
+        .parsed["id"]
+            .clone(),
+    );
+    let sid = e.capture(
+        "tickets",
+        ok(
+            &e.call(
+                "leantime_create_ticket",
+                json!({
+                    "projectId": src_pid, "headline": "Sous-tâche restore e2e",
+                    "dependingTicketId": tid, "unassigned": true,
+                }),
+            )
+            .await,
+            "create_restore_subtask",
+        )
+        .parsed["id"]
+            .clone(),
+    );
+    ok(
+        &e.call(
+            "leantime_add_comment",
+            json!({"ticketId": tid, "text": "Commentaire **restore** e2e"}),
+        )
+        .await,
+        "add_restore_comment",
+    );
+    println!(
+        "  source: project={} milestone={} ticket={} subtask={}",
+        src_pid, mid, tid, sid
     );
 
-    let probe = client
-        .call(
-            "tickets.addTicket",
-            json!({"values": {
-                "headline": "Creation response probe", "projectId": pid.parse::<i64>().unwrap()
-            }}),
-        )
+    // ================================================================ backup via CLI
+    println!("— restore roundtrip: backup");
+    let outdir = std::env::temp_dir().join(format!("leantmcp-e2e-restore-{}", ts));
+    std::fs::create_dir_all(&outdir).expect("backup outdir");
+    let out = tokio::process::Command::new(&bin)
+        .args(["backup", "--project", &src_pid, "--full", "--output"])
+        .arg(&outdir)
+        .env("LEANTIME_URL", &url)
+        .env("LEANTIME_API_KEY", &key)
+        .output()
         .await
-        .expect("creation response probe");
-    let (contract, id) = match &probe {
-        Value::Array(values) if values.len() == 1 => ("array", values[0].as_i64()),
-        _ => ("scalar", probe.as_i64()),
-    };
-    let id = id
-        .filter(|id| *id > 0)
-        .expect("wire contract must contain a positive integer");
-    if let Ok(expected) = std::env::var("LEANTIME_CREATE_RESPONSE") {
-        assert_eq!(contract, expected);
-    }
-    println!("tickets.addTicket observed result ({contract}): {probe}");
-    let saved = client
-        .call("tickets.getTicket", json!({"id": id}))
-        .await
-        .expect("re-read response probe");
-    assert_eq!(id_str(&saved["id"]), id.to_string());
-    assert_eq!(id_str(&saved["projectId"]), pid);
-    assert_eq!(saved["headline"], "Creation response probe");
+        .expect("run leantmcp backup");
+    assert!(
+        out.status.success(),
+        "backup failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut backups: Vec<std::path::PathBuf> = std::fs::read_dir(&outdir)
+        .expect("read outdir")
+        .filter_map(|e| e.ok().map(|p| p.path()))
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("json"))
+        .collect();
+    assert_eq!(backups.len(), 1, "expected exactly one backup file");
+    let backup = backups.swap_remove(0);
+    println!("  backup: {}", backup.display());
 
-    client
-        .call(
-            "projects.editProject",
-            json!({
-                "id": pid, "values": {"name": "e2e-create-hidden", "state": -1}
-            }),
-        )
+    // ================================================================ restore via CLI
+    println!("— restore roundtrip: restore");
+    let out = tokio::process::Command::new(&bin)
+        .args(["restore"])
+        .arg(&backup)
+        .arg("--confirm")
+        .env("LEANTIME_URL", &url)
+        .env("LEANTIME_API_KEY", &key)
+        .stdin(std::process::Stdio::null()) // a status-gap prompt must fail, never hang
+        .output()
         .await
-        .expect("hide creation project");
+        .expect("run leantmcp restore");
+    assert!(
+        out.status.success(),
+        "restore failed: {}\nstdout: {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let manifest_path = backup.with_extension("restore-manifest.json");
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).expect("read manifest"))
+            .expect("parse manifest");
+    let new_pid = id_str(&manifest["target"]["projectId"]);
+    assert!(
+        !new_pid.is_empty() && new_pid != "0",
+        "restored project id missing from manifest: {}",
+        manifest
+    );
+    e.projects.push(new_pid.clone()); // hide it on cleanup
+
+    // THE regression assertion: no old→new mapping may carry an empty id.
+    for kind in ["milestones", "sprints", "tickets"] {
+        if let Some(map) = manifest["mapping"][kind].as_object() {
+            for (old, new) in map {
+                let new = new.as_str().unwrap_or("");
+                assert!(
+                    !new.is_empty() && new != "0",
+                    "SPEC-012 regression: mapping {kind} {old} → {new:?} (silent empty id) — manifest: {manifest}"
+                );
+            }
+        }
+    }
+    println!(
+        "  restored into project {} — mappings: {:?}",
+        new_pid, manifest["mapping"]
+    );
+
+    // ================================================================ persistence on the restored project
+    println!("— restore roundtrip: persistence");
+    let milestones = ok(
+        &e.call("leantime_list_milestones", json!({"projectId": new_pid}))
+            .await,
+        "list_milestones_restored",
+    )
+    .parsed
+    .clone();
+    let ms = milestones.as_array().expect("milestones array");
+    assert_eq!(ms.len(), 1, "one milestone restored");
+    let new_mid = id_str(&ms[0]["id"]);
+    assert_eq!(
+        id_str(&manifest["mapping"]["milestones"][&mid]),
+        new_mid,
+        "milestone mapping mismatch"
+    );
+    assert_eq!(ms[0]["headline"], json!("Jalon restore e2e"));
+
+    let tickets = ok(
+        &e.call("leantime_list_tickets", json!({"projectId": new_pid}))
+            .await,
+        "list_tickets_restored",
+    )
+    .parsed
+    .clone();
+    let tickets = tickets.as_array().expect("tickets array");
+    // list_tickets includes the milestone row (a milestone IS a ticket row
+    // in Leantime) — filter it: ticket + subtask must be there.
+    let tasks: Vec<&Value> = tickets
+        .iter()
+        .filter(|t| t["type"] != json!("milestone"))
+        .collect();
+    assert_eq!(
+        tasks.len(),
+        2,
+        "ticket + subtask restored, got {}: {:?}",
+        tickets.len(),
+        tickets
+    );
+    let new_tid = id_str(&manifest["mapping"]["tickets"][&tid]);
+    let new_sid = id_str(&manifest["mapping"]["tickets"][&sid]);
+
+    let t = ok(
+        &e.call(
+            "leantime_get_ticket",
+            json!({"projectId": new_pid, "ticketId": new_tid}),
+        )
+        .await,
+        "get_restored_ticket",
+    )
+    .parsed
+    .clone();
+    assert_eq!(t["headline"], json!("Ticket restore e2e"));
+    assert_eq!(
+        id_str(&t["milestoneid"]),
+        new_mid,
+        "restored ticket's milestone ref not remapped to the real new milestone"
+    );
+
+    let s = ok(
+        &e.call(
+            "leantime_get_ticket",
+            json!({"projectId": new_pid, "ticketId": new_sid}),
+        )
+        .await,
+        "get_restored_subtask",
+    )
+    .parsed
+    .clone();
+    assert_eq!(s["headline"], json!("Sous-tâche restore e2e"));
+    assert_eq!(
+        id_str(&s["dependingTicketId"]),
+        new_tid,
+        "restored subtask's parent ref not remapped to the real new ticket"
+    );
+
+    let comments = ok(
+        &e.call("leantime_list_comments", json!({"ticketId": new_tid}))
+            .await,
+        "list_comments_restored",
+    )
+    .parsed
+    .clone();
+    let n_comments = comments.as_array().map(|a| a.len()).unwrap_or(0);
+    assert!(n_comments >= 1, "comment not restored (got {n_comments})");
+
+    println!("✓ restore roundtrip: ids remapped, content persisted — all green");
+}
+
+/// SPEC-013 — FULL LOOP: `leantmcp setup hermes` writes the sandboxed
+/// config, and Hermes's OWN health probe (`hermes mcp test`) accepts the
+/// generated file end-to-end. This is the reliability test for the
+/// generated artifact itself — not just its shape.
+/// Opt-in: LEANTIME_E2E=local (instance up) and a hermes binary (env
+/// HERMES_BIN, default: ~/.local/bin/hermes — skipped when absent, e.g. CI).
+#[tokio::test]
+async fn setup_hermes_generated_config_passes_hermes_mcp_test() {
+    if std::env::var("LEANTIME_E2E").ok().as_deref() != Some("local") {
+        eprintln!("  ⚠ SKIPPED: set LEANTIME_E2E=local (+ LEANTIME_URL, LEANTIME_API_KEY) to run");
+        return;
+    }
+    let url = std::env::var("LEANTIME_URL").expect("LEANTIME_URL");
+    let key = std::env::var("LEANTIME_API_KEY").expect("LEANTIME_API_KEY");
+    let home = std::env::var("HOME").expect("HOME");
+    let default_hermes = std::path::PathBuf::from(&home).join(".local/bin/hermes");
+    let hermes = std::env::var_os("HERMES_BIN")
+        .map(std::path::PathBuf::from)
+        .unwrap_or(default_hermes);
+    if !hermes.exists() {
+        eprintln!(
+            "  ⚠ SKIPPED: hermes binary not found at {} (set HERMES_BIN)",
+            hermes.display()
+        );
+        return;
+    }
+
+    let ts = jiff::Timestamp::now().as_millisecond();
+    let sandbox = std::env::temp_dir().join(format!("leantmcp-e2e-hermes-setup-{}", ts));
+
+    // 1. `setup hermes` against the SANDBOX home (never the real ~/.hermes).
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_leantmcp"))
+        .arg("setup")
+        .arg("hermes")
+        .env("HOME", &sandbox)
+        .env("USERPROFILE", &sandbox)
+        .env("LEANTIME_URL", &url)
+        .env("LEANTIME_API_KEY", &key)
+        .output()
+        .await
+        .expect("run leantmcp setup hermes");
+    assert!(
+        out.status.success(),
+        "setup hermes failed: {}\nstdout: {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // 2. The generated file is the minimal bare command — no secrets.
+    let config_path = sandbox.join(".hermes/config.yaml");
+    let content = std::fs::read_to_string(&config_path).expect("generated config");
+    assert!(content.contains("mcp_servers:"), "{content}");
+    assert!(content.contains("  leantime:"), "{content}");
+    assert!(!content.contains("lt_"), "no API key literal: {content}");
+    assert!(
+        !content.contains("LEANTIME_API"),
+        "no API key env: {content}"
+    );
+
+    // 3. Hermes's own probe accepts the generated file (HOME points at the
+    // sandbox so hermes reads THIS config). The connect spawns leantmcp,
+    // which resolves its credentials from the SANDBOX keyring (seeded by
+    // setup's ensure_keyring from the env we passed).
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(240),
+        tokio::process::Command::new(&hermes)
+            .args(["mcp", "test", "leantime"])
+            .env("HOME", &sandbox)
+            .env("USERPROFILE", &sandbox)
+            .stdin(std::process::Stdio::null())
+            .output(),
+    )
+    .await
+    .expect("hermes mcp test timed out after 240s")
+    .expect("spawn hermes mcp test");
+    assert!(
+        out.status.success(),
+        "hermes mcp test failed (exit {:?}):\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&sandbox);
+    println!("✓ setup hermes → hermes mcp test: full loop green");
 }

@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "leantime-mcp"
-version = "2.10.1"
+version = "2.10.3"
 dependencies = [
  "clap",
  "dirs",
@@ -668,7 +668,6 @@ dependencies = [
  "mockito",
  "reqwest",
  "rpassword",
- "serde",
  "serde_json",
  "thiserror 2.0.20",
  "tokio",
@@ -807,9 +806,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "portable-atomic"
@@ -1173,7 +1172,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
- "serde_derive",
 ]
 
 [[package]]
