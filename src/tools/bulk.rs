@@ -233,9 +233,12 @@ fn h_bulk_create(a: Value, cl: ClientRef) -> Pin<Box<dyn Future<Output = Value> 
 
             results.push(match c.create_ticket(v).await {
                 Ok(id) => {
-                    let id_str = id.as_str().map(str::to_string).unwrap_or_else(|| id.to_string());
+                    let id_str = id
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| id.to_string());
                     json!({ "index": i + 1, "ok": true, "id": id_str })
-                },
+                }
                 Err(e @ ApiError::UnconfirmedCreate(_)) => json!({
                     "index": i + 1, "ok": false, "outcome": "unconfirmed", "error": e.to_string()
                 }),
