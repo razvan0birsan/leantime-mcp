@@ -949,9 +949,9 @@ async fn create_ticket_body_without_id_is_an_error() {
     let (is_err, parsed) = parse(&r);
     assert!(is_err, "expected an error envelope: {:?}", parsed);
     let text = parsed.as_str().unwrap_or_default();
-    assert!(text.contains("addTicket returned no usable id"), "{}", text);
-    assert!(text.contains("raw response"), "{}", text);
-    assert!(text.contains("unexpected"), "{}", text);
+    assert!(text.contains("Unconfirmed ticket creation"), "{}", text);
+    assert!(text.contains("missing or invalid ticket ID"), "{}", text);
+    assert!(text.contains("before retrying"), "{}", text);
     add.assert();
 }
 
@@ -1516,7 +1516,10 @@ async fn bulk_create_soft_error_surfaces_msg() {
     let (is_err, parsed) = parse(&r);
     assert!(!is_err, "{:?}", parsed);
     assert_eq!(parsed["summary"]["failed"], json!(1));
-    assert_eq!(parsed["results"][0]["error"], json!("quota exceeded"));
+    assert!(parsed["results"][0]["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("quota exceeded"));
     m.assert();
 }
 
@@ -1550,10 +1553,10 @@ async fn bulk_create_partial_failure_summary() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(
+        .with_body_from_request(rpc_error_echo(
             json!({"jsonrpc": "2.0", "error": {"code": -32000, "message": "boom"}, "id": 2})
                 .to_string(),
-        )
+        ))
         .create_async()
         .await;
     let _ok2 = server
