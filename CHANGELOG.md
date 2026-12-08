@@ -1,5 +1,11 @@
 # Changelog
 
+## Fork integration notes — 2026-12-08
+
+- Merged upstream v2.10.3, retaining SPEC-011/012/014 patch-route compatibility, restoration-ID validation, and error-envelope safeguards.
+- Preserved downstream confirmed-versus-unconfirmed ticket/milestone creation outcomes, strict JSON-RPC write correlation, idempotency replay for returned uncertainty, and separate bulk unconfirmed counts.
+- Preserved fork release automation and the four-version Leantime contract matrix.
+
 ## v2.10.3 — 2026-12-06
 
 > 🙏 **Crédit downstream** : l'incompatibilité `tickets.patch` ci-dessous a
