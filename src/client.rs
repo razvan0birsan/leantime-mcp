@@ -781,7 +781,7 @@ impl LeantimeClient {
     }
 
     /// Create a ticket or milestone and return the ID allocated by Leantime.
-    pub(crate) async fn create_ticket(&mut self, values: Value) -> Result<i64, ApiError> {
+    pub(crate) async fn create_ticket(&mut self, values: Value) -> Result<Value, ApiError> {
         let result = self.call(ADD_TICKET, json!({ "values": values })).await;
         let result = match result {
             // Jsonrpc.php emits parse, invalid-request and method-not-found
@@ -807,8 +807,13 @@ impl LeantimeClient {
             Value::Array(values) if values.len() == 1 => &values[0],
             _ => &result,
         };
-        if let Some(id) = value.as_i64().filter(|id| *id > 0) {
-            return Ok(id);
+        let valid_id = match value {
+            Value::Number(_) => value.as_i64().filter(|id| *id > 0).is_some(),
+            Value::String(s) => s.parse::<i64>().ok().filter(|id| *id > 0).is_some(),
+            _ => false,
+        };
+        if valid_id {
+            return Ok(value.clone());
         }
         if value == &Value::Bool(false) {
             return Err(ApiError::CreateRejected("server returned false".into()));
