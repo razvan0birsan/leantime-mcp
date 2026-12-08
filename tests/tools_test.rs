@@ -2995,14 +2995,15 @@ async fn idempotency_failed_mutation_does_not_consume_the_key() {
         ))
         .create_async()
         .await;
-    // first attempt: server error → key NOT journaled; retry executes
+    // A confirmed soft rejection does not consume an idempotency key.
+    // HTTP 500 is unconfirmed and must NOT be blindly retried.
     let _fail = server
         .mock("POST", "/api/jsonrpc")
         .match_body(mockito::Matcher::PartialJsonString(
             json!({"method": "leantime.rpc.tickets.addTicket"}).to_string(),
         ))
-        .with_status(500)
-        .with_body("boom")
+        .with_status(200)
+        .with_body_from_request(rpc_echo(json!([false])))
         .expect(1)
         .create_async()
         .await;
@@ -3026,7 +3027,7 @@ async fn idempotency_failed_mutation_does_not_consume_the_key() {
         "failretry",
     )
     .await;
-    assert!(parse(&first).0, "first attempt must fail (HTTP 500)");
+    assert!(parse(&first).0, "first attempt must be rejected");
 
     let second = call_idem("leantime_create_ticket", args, &server.url(), "failretry").await;
     let (is_err, parsed) = parse(&second);
@@ -3323,9 +3324,10 @@ fn rpc_err(code: i64, message: &str) -> String {
     json!({"jsonrpc": "2.0", "error": {"code": code, "message": message}, "id": 1}).to_string()
 }
 
-/// Same, with a `data` field — the 3.7.3 wire shape splits the refusal:
-/// message="Method not found", data="Method doesn't exist: patchTicket".
-fn rpc_error_echo(response: String) -> impl Fn(&mockito::Request) -> Vec<u8> + Send + Sync + 'static {
+/// A fixture response whose ID follows the request ID.
+fn rpc_error_echo(
+    response: String,
+) -> impl Fn(&mockito::Request) -> Vec<u8> + Send + Sync + 'static {
     let template: Value = serde_json::from_str(&response).expect("valid mock RPC response");
     move |request| {
         let body = request.body().expect("JSON-RPC request body is available");
@@ -3336,6 +3338,8 @@ fn rpc_error_echo(response: String) -> impl Fn(&mockito::Request) -> Vec<u8> + S
     }
 }
 
+/// Same, with a `data` field — the 3.7.3 wire shape splits the refusal:
+/// message="Method not found", data="Method doesn't exist: patchTicket".
 fn rpc_err_data(code: i64, message: &str, data: &str) -> String {
     json!({"jsonrpc": "2.0", "error": {"code": code, "message": message, "data": data}, "id": 1})
         .to_string()
@@ -3382,7 +3386,7 @@ async fn legacy_fallback_case(probe_error_body: String) {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(probe_error_body)
+        .with_body_from_request(rpc_error_echo(probe_error_body))
         .expect(1)
         .create_async()
         .await;
@@ -3455,7 +3459,10 @@ async fn patch_route_is_probed_once_then_memoized_per_client() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body_from_request(rpc_error_echo(rpc_err(-32601, "Method doesn't exist: patchTicket")))
+        .with_body_from_request(rpc_error_echo(rpc_err(
+            -32601,
+            "Method doesn't exist: patchTicket",
+        )))
         .expect(1)
         .create_async()
         .await;
@@ -3840,7 +3847,10 @@ async fn update_ticket_legacy_other_32601_propagates_without_flip() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body_from_request(rpc_error_echo(rpc_err(-32601, "Method doesn't exist: patch")))
+        .with_body_from_request(rpc_error_echo(rpc_err(
+            -32601,
+            "Method doesn't exist: patch",
+        )))
         .expect(2) // BOTH updates stay on the legacy route — memo not flipped
         .create_async()
         .await;
