@@ -1,0 +1,20 @@
+name: Temporary serde_json lockfile diagnostic
+on:
+  pull_request:
+    branches: [uat]
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Resolve patched serde_json and display reproducible lockfile delta
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo update -p serde_json --precise 1.0.157
+          git diff -- Cargo.lock
+          cargo metadata --format-version 1 --no-deps > /dev/null
