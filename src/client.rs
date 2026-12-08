@@ -490,6 +490,14 @@ async fn rpc_roundtrip(
             || result.is_some() == error.is_some()
             || (error.is_some() && (code.is_none() || message.is_none())))
     {
+        // A malformed -32601 must never become a capability signal, even
+        // when an update may have been attempted. Preserve SPEC-014's
+        // explicit parse-error classification without attempting a fallback.
+        if code == Some(-32601) {
+            return RoundTrip::Fail(ApiError::Parse(
+                "Invalid method rejection response".into(),
+            ));
+        }
         return RoundTrip::Fail(ApiError::UnconfirmedPatchResponse);
     }
 

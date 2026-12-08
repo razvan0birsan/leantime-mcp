@@ -65,6 +65,18 @@ fn rpc_ok(result: Value) -> String {
     json!({ "jsonrpc": "2.0", "result": result, "id": 1 }).to_string()
 }
 
+/// Send a response correlated to the actual request instead of a fixed ID.
+/// Mockito's reusable mocks may serve several sequential JSON-RPC requests.
+fn rpc_echo(result: Value) -> impl Fn(&mockito::Request) -> Vec<u8> + Send + Sync + 'static {
+    move |request| {
+        let body = request.body().expect("JSON-RPC request body is available");
+        let req: Value = serde_json::from_slice(body).expect("valid JSON-RPC request");
+        json!({ "jsonrpc": "2.0", "result": result.clone(), "id": req["id"] })
+            .to_string()
+            .into_bytes()
+    }
+}
+
 // ---------------------------------------------------------------- update_project
 
 #[tokio::test]
@@ -95,7 +107,7 @@ async fn update_project_sends_only_provided_fields() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .create_async().await;
 
     let r = call(
@@ -123,7 +135,7 @@ async fn update_sprint_resends_full_field_set() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"id": "5", "projectId": "3", "name": "Old", "startDate": "2026-01-01", "endDate": "2026-02-01"})))
+        .with_body_from_request(rpc_echo(json!({"id": "5", "projectId": "3", "name": "Old", "startDate": "2026-01-01", "endDate": "2026-02-01"})))
         .create_async().await;
 
     let edit = server
@@ -137,7 +149,7 @@ async fn update_sprint_resends_full_field_set() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .create_async()
         .await;
 
@@ -183,7 +195,7 @@ async fn find_projects_demangles_ids() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "3-20260101120000", "name": "Mangled"}, {"id": "7", "name": "Clean"}]),
         ))
         .create_async()
@@ -218,7 +230,7 @@ async fn list_timesheets_extends_date_to_end_of_day() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([])))
+        .with_body_from_request(rpc_echo(json!([])))
         .create_async()
         .await;
 
@@ -245,7 +257,7 @@ async fn get_current_sprint_computed_from_dates() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([
+        .with_body_from_request(rpc_echo(json!([
             {"id": "1", "name": "past", "startDate": "2020-01-01", "endDate": "2020-02-01"},
             {"id": "2", "name": "now", "startDate": "2026-01-01", "endDate": "2030-12-31"},
         ])))
@@ -272,7 +284,7 @@ async fn get_current_sprint_falls_back_to_upcoming() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([
+        .with_body_from_request(rpc_echo(json!([
             {"id": "1", "name": "past", "startDate": "2020-01-01", "endDate": "2020-02-01"},
             {"id": "9", "name": "far", "startDate": "2035-06-01", "endDate": "2035-07-01"},
             {"id": "5", "name": "soon", "startDate": "2027-01-01", "endDate": "2027-02-01"},
@@ -342,7 +354,7 @@ async fn destructive_ask_executes_with_confirm_and_echoes_id() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(true)))
+        .with_body_from_request(rpc_echo(json!(true)))
         .create_async()
         .await;
 
@@ -370,7 +382,7 @@ async fn update_ticket_validates_editor_id() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "Lovelace"}]),
         ))
         .create_async()
@@ -431,7 +443,7 @@ async fn log_time_echoes_params_and_mode() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(true)))
+        .with_body_from_request(rpc_echo(json!(true)))
         .create_async().await;
 
     let r = call("leantime_log_time", json!({
@@ -472,7 +484,7 @@ async fn bulk_create_all_or_nothing_validation() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -504,7 +516,7 @@ async fn bulk_update_validates_editor_ids_upfront() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -539,7 +551,7 @@ async fn create_sprint_surfaces_leantime_soft_error() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!({"type": "error", "msg": "Duplicate sprint name"}),
         ))
         .create_async()
@@ -568,7 +580,7 @@ async fn get_ticket_enriches_single_item() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"id": "9", "status": 3, "headline": "T"})))
+        .with_body_from_request(rpc_echo(json!({"id": "9", "status": 3, "headline": "T"})))
         .create_async()
         .await;
 
@@ -578,7 +590,7 @@ async fn get_ticket_enriches_single_item() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"3": {"name": "In Progress", "statusType": "IN_PROGRESS", "class": "label-blue"}})))
+        .with_body_from_request(rpc_echo(json!({"3": {"name": "In Progress", "statusType": "IN_PROGRESS", "class": "label-blue"}})))
         .create_async().await;
 
     let r = call(
@@ -601,14 +613,14 @@ async fn get_ticket_enrichment_handles_string_status() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"id": "9", "status": "3"})))
+        .with_body_from_request(rpc_echo(json!({"id": "9", "status": "3"})))
         .create_async()
         .await;
     let _labels = server
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!({"3": {"name": "In Progress", "statusType": "IN_PROGRESS", "class": "blue"}}),
         ))
         .create_async()
@@ -637,7 +649,7 @@ async fn get_ticket_url_builds_deep_link_from_configured_base() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!({"id": "14", "headline": "Fix login", "projectId": "3"}),
         ))
         .create_async()
@@ -672,7 +684,7 @@ async fn get_ticket_url_missing_ticket_errors() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([false])))
+        .with_body_from_request(rpc_echo(json!([false])))
         .create_async()
         .await;
 
@@ -727,7 +739,7 @@ async fn add_comment_missing_ticket_surfaces_not_found() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(false)))
+        .with_body_from_request(rpc_echo(json!(false)))
         .create_async()
         .await;
 
@@ -752,7 +764,7 @@ async fn add_comment_passes_father_reply_param() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"id": "9", "type": "task", "headline": "T"})))
+        .with_body_from_request(rpc_echo(json!({"id": "9", "type": "task", "headline": "T"})))
         .create_async()
         .await;
 
@@ -766,7 +778,7 @@ async fn add_comment_passes_father_reply_param() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(true)))
+        .with_body_from_request(rpc_echo(json!(true)))
         .create_async()
         .await;
 
@@ -791,7 +803,7 @@ async fn create_ticket_normalizes_array_id_and_keeps_string_project_id() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -807,7 +819,7 @@ async fn create_ticket_normalizes_array_id_and_keeps_string_project_id() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([55])))
+        .with_body_from_request(rpc_echo(json!([55])))
         .create_async()
         .await;
 
@@ -835,7 +847,7 @@ async fn create_ticket_accepts_bare_id_shape_modern_leantime() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -847,7 +859,7 @@ async fn create_ticket_accepts_bare_id_shape_modern_leantime() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(42)))
+        .with_body_from_request(rpc_echo(json!(42)))
         .create_async()
         .await;
 
@@ -871,7 +883,7 @@ async fn create_ticket_accepts_bare_string_id_shape() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -883,7 +895,7 @@ async fn create_ticket_accepts_bare_string_id_shape() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!("43")))
+        .with_body_from_request(rpc_echo(json!("43")))
         .create_async()
         .await;
 
@@ -910,7 +922,7 @@ async fn create_ticket_body_without_id_is_an_error() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -922,7 +934,7 @@ async fn create_ticket_body_without_id_is_an_error() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"unexpected": "shape"})))
+        .with_body_from_request(rpc_echo(json!({"unexpected": "shape"})))
         .create_async()
         .await;
 
@@ -950,7 +962,7 @@ async fn create_milestone_accepts_bare_id_shape_modern_leantime() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -962,7 +974,7 @@ async fn create_milestone_accepts_bare_id_shape_modern_leantime() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(77)))
+        .with_body_from_request(rpc_echo(json!(77)))
         .create_async()
         .await;
 
@@ -989,7 +1001,7 @@ async fn destructive_allow_executes_without_confirm() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(true)))
+        .with_body_from_request(rpc_echo(json!(true)))
         .create_async()
         .await;
     let r = call(
@@ -1060,7 +1072,7 @@ async fn list_tickets_wraps_all_filters_in_search_criteria() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([])))
+        .with_body_from_request(rpc_echo(json!([])))
         .create_async()
         .await;
 
@@ -1088,7 +1100,7 @@ async fn list_tickets_omits_absent_filters() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([])))
+        .with_body_from_request(rpc_echo(json!([])))
         .create_async()
         .await;
 
@@ -1112,7 +1124,7 @@ async fn update_ticket_sends_only_changed_fields() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!({"id": "9", "projectId": "3", "headline": "Old", "status": "3"}),
         ))
         .create_async()
@@ -1124,7 +1136,7 @@ async fn update_ticket_sends_only_changed_fields() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"3": {"name": "Done", "statusType": "DONE"}})))
+        .with_body_from_request(rpc_echo(json!({"3": {"name": "Done", "statusType": "DONE"}})))
         .create_async()
         .await;
     let m = server
@@ -1137,7 +1149,7 @@ async fn update_ticket_sends_only_changed_fields() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .create_async()
         .await;
 
@@ -1174,7 +1186,7 @@ async fn update_ticket_patch_wrapped_false_reports_ok_false() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!({"id": "9", "projectId": "3", "headline": "Old", "status": "3"}),
         ))
         .create_async()
@@ -1186,7 +1198,7 @@ async fn update_ticket_patch_wrapped_false_reports_ok_false() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"3": {"name": "Done", "statusType": "DONE"}})))
+        .with_body_from_request(rpc_echo(json!({"3": {"name": "Done", "statusType": "DONE"}})))
         .create_async()
         .await;
     let m = server
@@ -1199,7 +1211,7 @@ async fn update_ticket_patch_wrapped_false_reports_ok_false() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([false])))
+        .with_body_from_request(rpc_echo(json!([false])))
         .create_async()
         .await;
 
@@ -1225,7 +1237,7 @@ async fn update_ticket_soft_error_reports_ok_false() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!({"id": "9", "projectId": "3", "headline": "Old", "status": "3"}),
         ))
         .create_async()
@@ -1237,7 +1249,7 @@ async fn update_ticket_soft_error_reports_ok_false() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"3": {"name": "Done", "statusType": "DONE"}})))
+        .with_body_from_request(rpc_echo(json!({"3": {"name": "Done", "statusType": "DONE"}})))
         .create_async()
         .await;
     let _m = server
@@ -1247,7 +1259,7 @@ async fn update_ticket_soft_error_reports_ok_false() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"msg": "no access", "type": "error"})))
+        .with_body_from_request(rpc_echo(json!({"msg": "no access", "type": "error"})))
         .create_async()
         .await;
     // A soft error is a server ANSWER on the negotiated route — no legacy
@@ -1260,7 +1272,7 @@ async fn update_ticket_soft_error_reports_ok_false() {
         .expect(0)
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .create_async()
         .await;
 
@@ -1284,7 +1296,7 @@ async fn create_ticket_maps_renamed_fields() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -1301,7 +1313,7 @@ async fn create_ticket_maps_renamed_fields() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([77])))
+        .with_body_from_request(rpc_echo(json!([77])))
         .create_async()
         .await;
 
@@ -1327,7 +1339,7 @@ async fn bulk_create_happy_path_markdown_and_subtask_link() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -1337,7 +1349,7 @@ async fn bulk_create_happy_path_markdown_and_subtask_link() {
         .match_body(mockito::Matcher::PartialJsonString(
             json!({"params": {"values": {"headline": "one", "description": "<p>desc <strong>b</strong></p>"}}}).to_string()))
         .with_status(200).with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([101]))).create_async().await;
+        .with_body_from_request(rpc_echo(json!([101]))).create_async().await;
     let _t2 = server
         .mock("POST", "/api/jsonrpc")
         .match_body(mockito::Matcher::PartialJsonString(
@@ -1346,7 +1358,7 @@ async fn bulk_create_happy_path_markdown_and_subtask_link() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([102])))
+        .with_body_from_request(rpc_echo(json!([102])))
         .create_async()
         .await;
 
@@ -1382,7 +1394,7 @@ async fn bulk_create_accepts_bare_id_response_shape() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -1394,7 +1406,7 @@ async fn bulk_create_accepts_bare_id_response_shape() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(42)))
+        .with_body_from_request(rpc_echo(json!(42)))
         .create_async()
         .await;
 
@@ -1420,7 +1432,7 @@ async fn bulk_create_accepts_string_id_response_shapes() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -1432,7 +1444,7 @@ async fn bulk_create_accepts_string_id_response_shapes() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(["43"])))
+        .with_body_from_request(rpc_echo(json!(["43"])))
         .create_async()
         .await;
     let _b = server
@@ -1442,7 +1454,7 @@ async fn bulk_create_accepts_string_id_response_shapes() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!("44")))
+        .with_body_from_request(rpc_echo(json!("44")))
         .create_async()
         .await;
 
@@ -1471,7 +1483,7 @@ async fn bulk_create_soft_error_surfaces_msg() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -1483,7 +1495,7 @@ async fn bulk_create_soft_error_surfaces_msg() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"msg": "quota exceeded", "type": "error"})))
+        .with_body_from_request(rpc_echo(json!({"msg": "quota exceeded", "type": "error"})))
         .create_async()
         .await;
 
@@ -1507,7 +1519,7 @@ async fn bulk_create_partial_failure_summary() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -1520,7 +1532,7 @@ async fn bulk_create_partial_failure_summary() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([201])))
+        .with_body_from_request(rpc_echo(json!([201])))
         .create_async()
         .await;
     let _bad = server
@@ -1543,7 +1555,7 @@ async fn bulk_create_partial_failure_summary() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([203])))
+        .with_body_from_request(rpc_echo(json!([203])))
         .create_async()
         .await;
 
@@ -1579,7 +1591,7 @@ async fn bulk_schedule_sends_sprint_and_dates_patch() {
         .match_body(mockito::Matcher::PartialJsonString(
             json!({"method": "leantime.rpc.tickets.patchTicket", "params": {"id": "9", "values": {"sprint": "2", "editFrom": "2026-01-05", "editTo": "2026-01-10"}}}).to_string()))
         .with_status(200).with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true]))).create_async().await;
+        .with_body_from_request(rpc_echo(json!([true]))).create_async().await;
 
     let r = call("leantime_bulk_schedule_tickets", json!({
         "projectId": "4",
@@ -1606,7 +1618,7 @@ async fn add_comment_recovers_from_post_insert_notification_crash() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"id": "9", "type": "task", "headline": "T"})))
+        .with_body_from_request(rpc_echo(json!({"id": "9", "type": "task", "headline": "T"})))
         .create_async()
         .await;
 
@@ -1629,7 +1641,7 @@ async fn add_comment_recovers_from_post_insert_notification_crash() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([{"id": "5", "text": html}])))
+        .with_body_from_request(rpc_echo(json!([{"id": "5", "text": html}])))
         .create_async()
         .await;
 
@@ -1693,7 +1705,7 @@ async fn log_time_accepts_exactly_24_hours() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(true)))
+        .with_body_from_request(rpc_echo(json!(true)))
         .create_async()
         .await;
 
@@ -1738,7 +1750,7 @@ async fn ctx_happy_mocks(
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!({"id": 3, "name": "Vision", "state": "active"}),
         ))
         .create_async()
@@ -1750,7 +1762,7 @@ async fn ctx_happy_mocks(
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"percentdone": "62.5"})))
+        .with_body_from_request(rpc_echo(json!({"percentdone": "62.5"})))
         .create_async()
         .await;
     // Main ticket set — 4 tickets exercising every health/milestone path:
@@ -1766,7 +1778,7 @@ async fn ctx_happy_mocks(
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([
+        .with_body_from_request(rpc_echo(json!([
             {"id": "101", "type": "task", "status": "3", "editorId": "1", "sprint": "7",
              "headline": "Done thing", "date": "2026-09-05 10:00:00",
              "milestoneid": "260", "storypoints": "2", "priority": "1"},
@@ -1792,7 +1804,7 @@ async fn ctx_happy_mocks(
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(milestones))
+        .with_body_from_request(rpc_echo(milestones))
         .create_async()
         .await;
     let _sp = server
@@ -1802,7 +1814,7 @@ async fn ctx_happy_mocks(
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(sprints))
+        .with_body_from_request(rpc_echo(sprints))
         .create_async()
         .await;
     let _st = server
@@ -1812,7 +1824,7 @@ async fn ctx_happy_mocks(
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(ctx_status_map()))
+        .with_body_from_request(rpc_echo(ctx_status_map()))
         .create_async()
         .await;
     _guard
@@ -2021,7 +2033,7 @@ async fn project_context_project_not_found() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(false)))
+        .with_body_from_request(rpc_echo(json!(false)))
         .create_async()
         .await;
 
@@ -2079,7 +2091,7 @@ async fn project_context_zero_storypoints_fall_back_to_default_effort() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([
+        .with_body_from_request(rpc_echo(json!([
             {"id": "201", "type": "task", "status": "3", "editorId": "1",
              "headline": "A", "date": "2026-09-05 10:00:00",
              "milestoneid": "260", "storypoints": 0, "priority": 0},
@@ -2095,7 +2107,7 @@ async fn project_context_zero_storypoints_fall_back_to_default_effort() {
             json!({"method": "leantime.rpc.projects.getProject", "params": {"id": "3"}})
                 .to_string(),
         ))
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!({"id": 3, "name": "Vision", "state": "active"}),
         ))
         .create_async()
@@ -2105,7 +2117,7 @@ async fn project_context_zero_storypoints_fall_back_to_default_effort() {
         .match_body(mockito::Matcher::PartialJsonString(
             json!({"method": "leantime.rpc.projects.getProjectProgress"}).to_string(),
         ))
-        .with_body(rpc_ok(json!({"percentdone": "100.0"})))
+        .with_body_from_request(rpc_echo(json!({"percentdone": "100.0"})))
         .create_async()
         .await;
     let _ms = server
@@ -2116,7 +2128,7 @@ async fn project_context_zero_storypoints_fall_back_to_default_effort() {
             }})
             .to_string(),
         ))
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "260", "headline": "Phase 1", "type": "milestone", "status": "3"}]),
         ))
         .create_async()
@@ -2126,7 +2138,7 @@ async fn project_context_zero_storypoints_fall_back_to_default_effort() {
         .match_body(mockito::Matcher::PartialJsonString(
             json!({"method": "leantime.rpc.sprints.getAllSprints"}).to_string(),
         ))
-        .with_body(rpc_ok(json!([])))
+        .with_body_from_request(rpc_echo(json!([])))
         .create_async()
         .await;
     let _st = server
@@ -2134,7 +2146,7 @@ async fn project_context_zero_storypoints_fall_back_to_default_effort() {
         .match_body(mockito::Matcher::PartialJsonString(
             json!({"method": "leantime.rpc.tickets.getStatusLabels"}).to_string(),
         ))
-        .with_body(rpc_ok(ctx_status_map()))
+        .with_body_from_request(rpc_echo(ctx_status_map()))
         .create_async()
         .await;
 
@@ -2161,7 +2173,7 @@ async fn dr_users_mock(server: &mut Server) {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "Lovelace"}]),
         ))
         .create_async()
@@ -2245,7 +2257,7 @@ async fn dry_run_update_ticket_from_to_with_status_label() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!({"id": "123", "projectId": "3", "headline": "Old", "status": "3"}),
         ))
         .create_async()
@@ -2257,7 +2269,7 @@ async fn dry_run_update_ticket_from_to_with_status_label() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({
+        .with_body_from_request(rpc_echo(json!({
             "3": {"name": "Done", "statusType": "DONE"},
             "2": {"name": "In Progress", "statusType": "IN_PROGRESS"}
         })))
@@ -2292,7 +2304,7 @@ async fn dry_run_update_ticket_same_value_warns() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"id": "123", "projectId": "3", "status": 3})))
+        .with_body_from_request(rpc_echo(json!({"id": "123", "projectId": "3", "status": 3})))
         .create_async()
         .await;
     let _st = server
@@ -2302,7 +2314,7 @@ async fn dry_run_update_ticket_same_value_warns() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"3": {"name": "Done", "statusType": "DONE"}})))
+        .with_body_from_request(rpc_echo(json!({"3": {"name": "Done", "statusType": "DONE"}})))
         .create_async()
         .await;
 
@@ -2330,7 +2342,7 @@ async fn dry_run_absent_executes_mutation() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([777])))
+        .with_body_from_request(rpc_echo(json!([777])))
         .create_async()
         .await;
 
@@ -2515,7 +2527,7 @@ async fn fetch_limit_env_override_reaches_the_wire() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!({"id": 3, "name": "Vision", "state": "active"}),
         ))
         .create_async()
@@ -2527,7 +2539,7 @@ async fn fetch_limit_env_override_reaches_the_wire() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"percentdone": "0"})))
+        .with_body_from_request(rpc_echo(json!({"percentdone": "0"})))
         .create_async()
         .await;
     let _sp = server
@@ -2537,7 +2549,7 @@ async fn fetch_limit_env_override_reaches_the_wire() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([])))
+        .with_body_from_request(rpc_echo(json!([])))
         .create_async()
         .await;
     let _st = server
@@ -2547,7 +2559,7 @@ async fn fetch_limit_env_override_reaches_the_wire() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({})))
+        .with_body_from_request(rpc_echo(json!({})))
         .create_async()
         .await;
     let m = server
@@ -2560,7 +2572,7 @@ async fn fetch_limit_env_override_reaches_the_wire() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([])))
+        .with_body_from_request(rpc_echo(json!([])))
         .create_async()
         .await;
     // The milestone-fetch mock must ALSO expect 777 (mockito: newest wins,
@@ -2575,7 +2587,7 @@ async fn fetch_limit_env_override_reaches_the_wire() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([])))
+        .with_body_from_request(rpc_echo(json!([])))
         .create_async()
         .await;
 
@@ -2604,7 +2616,7 @@ async fn fetch_limit_default_10000_on_the_wire() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!({"id": 3, "name": "Vision", "state": "active"}),
         ))
         .create_async()
@@ -2616,7 +2628,7 @@ async fn fetch_limit_default_10000_on_the_wire() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"percentdone": "0"})))
+        .with_body_from_request(rpc_echo(json!({"percentdone": "0"})))
         .create_async()
         .await;
     let _st = server
@@ -2626,7 +2638,7 @@ async fn fetch_limit_default_10000_on_the_wire() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({})))
+        .with_body_from_request(rpc_echo(json!({})))
         .create_async()
         .await;
     let m = server
@@ -2639,7 +2651,7 @@ async fn fetch_limit_default_10000_on_the_wire() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([])))
+        .with_body_from_request(rpc_echo(json!([])))
         .create_async()
         .await;
 
@@ -2672,7 +2684,7 @@ async fn list_tickets_notes_truncation_at_cap() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(Value::Array(items)))
+        .with_body_from_request(rpc_echo(Value::Array(items)))
         .create_async()
         .await;
     let _st = server
@@ -2682,7 +2694,7 @@ async fn list_tickets_notes_truncation_at_cap() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"3": {"name": "Done", "statusType": "DONE"}})))
+        .with_body_from_request(rpc_echo(json!({"3": {"name": "Done", "statusType": "DONE"}})))
         .create_async()
         .await;
 
@@ -2713,7 +2725,7 @@ async fn list_tickets_resolves_status_label_to_id() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({
+        .with_body_from_request(rpc_echo(json!({
             "3": {"name": "New", "statusType": "NEW"},
             "4": {"name": "In Progress", "statusType": "IN_PROGRESS"},
             "0": {"name": "Done", "statusType": "DONE"}
@@ -2730,7 +2742,7 @@ async fn list_tickets_resolves_status_label_to_id() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([])))
+        .with_body_from_request(rpc_echo(json!([])))
         .create_async()
         .await;
 
@@ -2755,7 +2767,7 @@ async fn list_tickets_status_resolution_is_case_insensitive() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({
+        .with_body_from_request(rpc_echo(json!({
             "3": {"name": "New", "statusType": "NEW"},
             "4": {"name": "In Progress", "statusType": "IN_PROGRESS"}
         })))
@@ -2768,7 +2780,7 @@ async fn list_tickets_status_resolution_is_case_insensitive() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([])))
+        .with_body_from_request(rpc_echo(json!([])))
         .create_async()
         .await;
 
@@ -2793,7 +2805,7 @@ async fn list_tickets_resolves_csv_of_labels() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({
+        .with_body_from_request(rpc_echo(json!({
             "3": {"name": "New", "statusType": "NEW"},
             "0": {"name": "Done", "statusType": "DONE"}
         })))
@@ -2806,7 +2818,7 @@ async fn list_tickets_resolves_csv_of_labels() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([])))
+        .with_body_from_request(rpc_echo(json!([])))
         .create_async()
         .await;
 
@@ -2833,7 +2845,7 @@ async fn list_tickets_magic_done_passes_through() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"0": {"name": "Done", "statusType": "DONE"}})))
+        .with_body_from_request(rpc_echo(json!({"0": {"name": "Done", "statusType": "DONE"}})))
         .create_async()
         .await;
     let m = server
@@ -2843,7 +2855,7 @@ async fn list_tickets_magic_done_passes_through() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([])))
+        .with_body_from_request(rpc_echo(json!([])))
         .create_async()
         .await;
 
@@ -2868,7 +2880,7 @@ async fn list_tickets_unknown_status_label_errors_without_fetching() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({
+        .with_body_from_request(rpc_echo(json!({
             "3": {"name": "New", "statusType": "NEW"},
             "0": {"name": "Done", "statusType": "DONE"}
         })))
@@ -2905,7 +2917,7 @@ async fn idempotency_replay_returns_cached_result_without_second_write() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -2918,7 +2930,7 @@ async fn idempotency_replay_returns_cached_result_without_second_write() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([777])))
+        .with_body_from_request(rpc_echo(json!([777])))
         .expect(1)
         .create_async()
         .await;
@@ -2960,7 +2972,7 @@ async fn idempotency_failed_mutation_does_not_consume_the_key() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -2983,7 +2995,7 @@ async fn idempotency_failed_mutation_does_not_consume_the_key() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([888])))
+        .with_body_from_request(rpc_echo(json!([888])))
         .expect(1)
         .create_async()
         .await;
@@ -3015,7 +3027,7 @@ async fn idempotency_key_reused_across_tools_is_an_error() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -3027,7 +3039,7 @@ async fn idempotency_key_reused_across_tools_is_an_error() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([5])))
+        .with_body_from_request(rpc_echo(json!([5])))
         .expect(1)
         .create_async()
         .await;
@@ -3070,7 +3082,7 @@ async fn idempotency_dry_run_does_not_consume_the_key() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -3082,7 +3094,7 @@ async fn idempotency_dry_run_does_not_consume_the_key() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([9])))
+        .with_body_from_request(rpc_echo(json!([9])))
         .expect(1) // the dry-run makes no mutation call; the real one executes once
         .create_async()
         .await;
@@ -3118,7 +3130,7 @@ async fn idempotency_bulk_create_replays_whole_batch() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!([{"id": "1", "firstname": "Ada", "lastname": "L"}]),
         ))
         .create_async()
@@ -3130,7 +3142,7 @@ async fn idempotency_bulk_create_replays_whole_batch() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([31])))
+        .with_body_from_request(rpc_echo(json!([31])))
         .expect(2) // two items in the batch — once. The replay adds nothing.
         .create_async()
         .await;
@@ -3171,7 +3183,7 @@ async fn update_ticket_envelope_reports_changed_and_unchanged() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!({"id": "12", "projectId": "3", "headline": "Same", "priority": 2, "status": "0"}),
         ))
         .create_async()
@@ -3183,7 +3195,7 @@ async fn update_ticket_envelope_reports_changed_and_unchanged() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({"0": {"name": "New", "statusType": "NEW"}, "3": {"name": "Done", "statusType": "DONE"}})))
+        .with_body_from_request(rpc_echo(json!({"0": {"name": "New", "statusType": "NEW"}, "3": {"name": "Done", "statusType": "DONE"}})))
         .create_async()
         .await;
     let m = server
@@ -3193,7 +3205,7 @@ async fn update_ticket_envelope_reports_changed_and_unchanged() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .expect(1)
         .create_async()
         .await;
@@ -3237,7 +3249,7 @@ async fn update_milestone_envelope_reports_changed() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(
+        .with_body_from_request(rpc_echo(
             json!({"id": "20", "projectId": "3", "type": "milestone", "headline": "Old name"}),
         ))
         .create_async()
@@ -3249,7 +3261,7 @@ async fn update_milestone_envelope_reports_changed() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({})))
+        .with_body_from_request(rpc_echo(json!({})))
         .create_async()
         .await;
     let m = server
@@ -3259,7 +3271,7 @@ async fn update_milestone_envelope_reports_changed() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(true)))
+        .with_body_from_request(rpc_echo(json!(true)))
         .create_async()
         .await;
 
@@ -3309,7 +3321,7 @@ async fn update_ticket_read_mocks(server: &mut Server, ticket: Value) {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(ticket))
+        .with_body_from_request(rpc_echo(ticket))
         .create_async()
         .await;
     server
@@ -3319,7 +3331,7 @@ async fn update_ticket_read_mocks(server: &mut Server, ticket: Value) {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!({})))
+        .with_body_from_request(rpc_echo(json!({})))
         .create_async()
         .await;
 }
@@ -3355,7 +3367,7 @@ async fn legacy_fallback_case(probe_error_body: String) {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .expect(1)
         .create_async()
         .await;
@@ -3425,7 +3437,7 @@ async fn patch_route_is_probed_once_then_memoized_per_client() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .expect(2)
         .create_async()
         .await;
@@ -3481,7 +3493,7 @@ async fn update_ticket_other_32601_propagates_without_fallback() {
         .expect(0)
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .create_async()
         .await;
 
@@ -3543,7 +3555,7 @@ async fn update_ticket_stale_legacy_route_self_heals_after_upgrade() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .expect(1)
         .create_async()
         .await;
@@ -3571,7 +3583,7 @@ async fn update_ticket_stale_legacy_route_self_heals_after_upgrade() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(true)))
+        .with_body_from_request(rpc_echo(json!(true)))
         .expect(1)
         .create_async()
         .await;
@@ -3584,7 +3596,7 @@ async fn update_ticket_stale_legacy_route_self_heals_after_upgrade() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(true)))
+        .with_body_from_request(rpc_echo(json!(true)))
         .expect(1)
         .create_async()
         .await;
@@ -3674,7 +3686,7 @@ async fn update_ticket_self_heal_retry_failure_propagates_without_loop() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .expect(1)
         .create_async()
         .await;
@@ -3711,7 +3723,7 @@ async fn update_ticket_self_heal_retry_failure_propagates_without_loop() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(true)))
+        .with_body_from_request(rpc_echo(json!(true)))
         .expect(1)
         .create_async()
         .await;
@@ -3810,7 +3822,7 @@ async fn update_ticket_legacy_other_32601_propagates_without_flip() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(true)))
+        .with_body_from_request(rpc_echo(json!(true)))
         .expect(0) // a flip would write here — must never happen
         .create_async()
         .await;
@@ -3872,7 +3884,7 @@ async fn update_ticket_uncorrelated_rejection_propagates_without_fallback_or_mem
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .expect(0) // a fallback on parsed garbage must never happen
         .create_async()
         .await;
@@ -3930,7 +3942,7 @@ async fn update_ticket_validation_rpc_error_is_error_result_without_memo() {
         .expect(0)
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .create_async()
         .await;
 
@@ -3984,7 +3996,7 @@ async fn update_ticket_never_sends_omitted_fields() {
         .mock("POST", "/api/jsonrpc")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(false)))
+        .with_body_from_request(rpc_echo(json!(false)))
         .expect(0)
         .create_async()
         .await;
@@ -4000,7 +4012,7 @@ async fn update_ticket_never_sends_omitted_fields() {
         })))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .expect(1)
         .create_async()
         .await;
@@ -4049,7 +4061,7 @@ async fn update_ticket_multi_field_null_and_empty_contract() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .expect(1)
         .create_async()
         .await;
@@ -4104,7 +4116,7 @@ async fn bulk_update_legacy_summary_reports_route_that_wrote() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .expect(2)
         .create_async()
         .await;
@@ -4160,7 +4172,7 @@ async fn bulk_update_mixed_route_summary_reports_switch() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .expect(1)
         .create_async()
         .await;
@@ -4188,7 +4200,7 @@ async fn bulk_update_mixed_route_summary_reports_switch() {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(true)))
+        .with_body_from_request(rpc_echo(json!(true)))
         .expect(1)
         .create_async()
         .await;
@@ -4242,7 +4254,7 @@ async fn users_all_mock(server: &mut Server) -> mockito::Mock {
         ))
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([])))
+        .with_body_from_request(rpc_echo(json!([])))
         .create_async()
         .await
 }
@@ -4302,7 +4314,7 @@ async fn bulk_create_execution_envelope_carries_timeout_warning() {
         .expect(19)
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!(["42"])))
+        .with_body_from_request(rpc_echo(json!(["42"])))
         .create_async()
         .await;
 
@@ -4336,7 +4348,7 @@ async fn bulk_schedule_execution_carries_timeout_warning() {
         .expect(19)
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .create_async()
         .await;
 
@@ -4370,7 +4382,7 @@ async fn bulk_update_execution_envelope_carries_timeout_warning() {
         .expect(19)
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(rpc_ok(json!([true])))
+        .with_body_from_request(rpc_echo(json!([true])))
         .create_async()
         .await;
 
@@ -4516,7 +4528,7 @@ async fn ticket_creation_rejects_malformed_results_and_envelopes() {
         .match_body(mockito::Matcher::PartialJson(
             json!({"method": "leantime.rpc.users.getAll"}),
         ))
-        .with_body(rpc_ok(json!([])))
+        .with_body_from_request(rpc_echo(json!([])))
         .expect(cases.len())
         .create_async()
         .await;
