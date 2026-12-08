@@ -494,7 +494,9 @@ async fn rpc_roundtrip(
         // when an update may have been attempted. Preserve SPEC-014's
         // explicit parse-error classification without attempting a fallback.
         if code == Some(-32601) {
-            return RoundTrip::Fail(ApiError::Parse("Invalid method rejection response".into()));
+            return RoundTrip::Fail(ApiError::Parse(
+                "Invalid method rejection response (uncorrelated JSON-RPC error)".into(),
+            ));
         }
         return RoundTrip::Fail(ApiError::UnconfirmedPatchResponse);
     }
